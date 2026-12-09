@@ -49,6 +49,18 @@ sb uninstall # 卸载
 sb help      # 查看全部命令和选项
 ```
 
+## 多用户
+
+每个用户有独立的链接和二维码，删除某个用户不影响其他人：
+
+```bash
+sb user add alice   # 新增用户 alice，并显示他的节点链接
+sb user list        # 查看所有用户
+sb user show alice  # 查看 alice 的链接
+sb user qr alice    # 显示 alice 的 sing-box 导入二维码
+sb user del alice   # 删除 alice，他的链接立即失效
+```
+
 ## 客户端导入
 
 - **sing-box 客户端**：在服务器上运行 `sb qr`，用客户端扫描终端里的黑白块二维码（需已启用 Tunnel 备用节点）。

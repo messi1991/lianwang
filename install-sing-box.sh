@@ -54,6 +54,8 @@ readonly TUNNEL_UNIT_FILE="/etc/systemd/system/sing-box-cloudflared.service"
 readonly TUNNEL_SERVICE_NAME="sing-box-cloudflared"
 readonly PROFILE_GATEWAY_FILE="${STATE_DIR}/profile-gateway.py"
 readonly PROFILE_COPY_FILE="${STATE_DIR}/sing-box-client.json"
+readonly PROFILES_DIR="${STATE_DIR}/profiles"
+readonly PROFILE_MAP_FILE="${STATE_DIR}/profile-map.json"
 readonly PROFILE_UNIT_FILE="/etc/systemd/system/sing-box-profile.service"
 readonly PROFILE_SERVICE_NAME="sing-box-profile"
 readonly SB_LIB_DIR="/usr/local/lib/sing-box-installer"
@@ -97,7 +99,9 @@ usage() {
 命令:
   install    安装/更新并配置 sing-box（默认命令，重复运行保留原凭据）
   show       显示节点链接和客户端文件位置
-  qr         显示 sing-box 客户端导入二维码（终端黑白块，需启用 Tunnel）
+  qr [用户]  显示 sing-box 客户端导入二维码（终端黑白块，需启用 Tunnel）
+  user       多用户管理: user add <名称> / user list / user show <名称> /
+             user qr <名称> / user del <名称>
   status     查看服务状态和监听端口
   update     只更新 sing-box 程序包并重启服务
   rotate     轮换全部端口、凭据和 Hysteria2 证书（旧链接立即失效）
@@ -137,7 +141,7 @@ install / rotate 选项:
   sudo bash ${SCRIPT_NAME} qr
   sudo bash ${SCRIPT_NAME} rotate --yes
 
-安装完成后可直接用快捷命令：sb qr / sb show / sb status / sb rotate
+安装完成后可直接用快捷命令：sb qr / sb show / sb status / sb rotate / sb user add alice
 
 注意:
   - 云服务器安全组/防火墙仍需放行脚本输出的 TCP 与 UDP 端口。
@@ -263,6 +267,9 @@ run_python() {
   python3 - "$@" <<'PYEOF'
 import base64
 import json
+import re
+import secrets
+import uuid as uuid_module
 import os
 import sys
 from urllib.parse import quote, urlencode
@@ -281,6 +288,36 @@ def atomic_write(path, content, mode=0o600):
         os.fsync(f.fileno())
     os.chmod(tmp, mode)
     os.replace(tmp, path)
+
+def all_users(s):
+    # 第一个是默认用户（顶层凭据，兼容旧版本）；其余在 s["users"]。
+    users = [{
+        "username": "default",
+        "uuid": s["uuid"],
+        "hy2_password": s["hy2_password"],
+        "tunnel_uuid": s.get("tunnel_uuid", ""),
+        "profile_secret": s.get("profile_secret", ""),
+    }]
+    users.extend(s.get("users") or [])
+    return users
+
+def find_user(s, username):
+    for user in all_users(s):
+        if user["username"] == username:
+            return user
+    return None
+
+def user_state(s, user):
+    # 把某个用户的凭据套进状态副本，复用单用户生成逻辑。
+    view = dict(s)
+    view["uuid"] = user["uuid"]
+    view["hy2_password"] = user["hy2_password"]
+    view["tunnel_uuid"] = user.get("tunnel_uuid", "")
+    view["profile_secret"] = user.get("profile_secret", "")
+    if user["username"] != "default":
+        view["name"] = s["name"] + "-" + user["username"]
+        view["profile_url"] = ""
+    return view
 
 def host_for_url(host):
     return "[%s]" % host if ":" in host and not host.startswith("[") else host
@@ -340,7 +377,8 @@ def server_config(s, cert_path, key_path):
         "listen": "::",
         "listen_port": s["hy2_port"],
         "obfs": {"type": "salamander", "password": s["hy2_obfs_password"]},
-        "users": [{"name": s["name"], "password": s["hy2_password"]}],
+        "users": [{"name": u["username"], "password": u["hy2_password"]}
+                  for u in all_users(s)],
         "tls": {
             "enabled": True,
             "server_name": s["sni"],
@@ -372,10 +410,10 @@ def server_config(s, cert_path, key_path):
                 "listen": "::",
                 "listen_port": s["reality_port"],
                 "users": [{
-                    "name": s["name"],
-                    "uuid": s["uuid"],
+                    "name": u["username"],
+                    "uuid": u["uuid"],
                     "flow": "xtls-rprx-vision",
-                }],
+                } for u in all_users(s)],
                 "tls": {
                     "enabled": True,
                     "server_name": s["sni"],
@@ -403,7 +441,8 @@ def server_config(s, cert_path, key_path):
             # tunnel_port 由本机网关监听（同时提供 sing-box 配置下载），
             # WebSocket 流量转发到 tunnel_port+1 的这个入站。
             "listen_port": s["tunnel_port"] + 1,
-            "users": [{"name": s["name"], "uuid": s["tunnel_uuid"]}],
+            "users": [{"name": u["username"], "uuid": u["tunnel_uuid"]}
+                      for u in all_users(s)],
             "transport": {
                 "type": "ws",
                 "path": s["tunnel_path"],
@@ -673,7 +712,7 @@ Clash Verge:
           若被丢弃，请改用 clash-verge.yaml。
 
 sing-box 官方客户端:
-  在服务器终端运行 sudo bash install-sing-box.sh qr，用 sing-box 客户端
+  在服务器终端运行 sb qr，用 sing-box 客户端
   扫描终端里的黑白块二维码即可导入全部节点（需启用 Tunnel 备用节点）。
   也可以导入 sing-box-client.json 作为本地配置。
 
@@ -693,21 +732,27 @@ def cmd_render(args):
     atomic_write(server_out,
                  json.dumps(server_config(s, cert_path, key_path),
                             ensure_ascii=False, indent=2) + "\n", 0o640)
-    os.makedirs(client_dir, exist_ok=True)
-    links = [x for x in build_links(s) if x]
-    atomic_write(os.path.join(client_dir, "links.txt"),
-                 "\n".join(links) + "\n")
-    atomic_write(os.path.join(client_dir, "subscription-base64.txt"),
-                 base64.b64encode(("\n".join(links) + "\n").encode()).decode() + "\n")
-    atomic_write(os.path.join(client_dir, "clash-verge.yaml"), clash_yaml(s))
-    atomic_write(os.path.join(client_dir, "sing-box-client.json"),
-                 json.dumps(singbox_client_config(s, cert_pem),
-                            ensure_ascii=False, indent=2) + "\n")
-    atomic_write(os.path.join(client_dir, "README.txt"), client_readme(s))
-    import_link = build_import_link(s)
-    if import_link:
-        atomic_write(os.path.join(client_dir, "sing-box-import-link.txt"),
-                     import_link + "\n")
+    for user in all_users(s):
+        view = user_state(s, user)
+        if user["username"] == "default":
+            out_dir = client_dir
+        else:
+            out_dir = os.path.join(client_dir, "users", user["username"])
+        os.makedirs(out_dir, exist_ok=True)
+        links = [x for x in build_links(view) if x]
+        atomic_write(os.path.join(out_dir, "links.txt"),
+                     "\n".join(links) + "\n")
+        atomic_write(os.path.join(out_dir, "subscription-base64.txt"),
+                     base64.b64encode(("\n".join(links) + "\n").encode()).decode() + "\n")
+        atomic_write(os.path.join(out_dir, "clash-verge.yaml"), clash_yaml(view))
+        atomic_write(os.path.join(out_dir, "sing-box-client.json"),
+                     json.dumps(singbox_client_config(view, cert_pem),
+                                ensure_ascii=False, indent=2) + "\n")
+        atomic_write(os.path.join(out_dir, "README.txt"), client_readme(view))
+        import_link = build_import_link(view)
+        if import_link:
+            atomic_write(os.path.join(out_dir, "sing-box-import-link.txt"),
+                         import_link + "\n")
 
 def build_import_link(s):
     # sing-box 官方客户端只认远程配置导入链接。启用 Tunnel 时配置经
@@ -723,12 +768,72 @@ def build_import_link(s):
 
 def cmd_links(args):
     s = load_state(args[0])
-    for link in build_links(s):
+    username = args[1] if len(args) > 1 else "default"
+    user = find_user(s, username)
+    if user is None:
+        sys.exit("用户不存在: " + username)
+    view = user_state(s, user)
+    for link in build_links(view):
         if link:
             print(link)
-    import_link = build_import_link(s)
+    import_link = build_import_link(view)
     if import_link:
         print(import_link)
+
+def save_state(path, s):
+    atomic_write(path, json.dumps(s, ensure_ascii=False, indent=2) + "\n", 0o600)
+
+def new_credentials():
+    return {
+        "uuid": str(uuid_module.uuid4()),
+        "hy2_password": secrets.token_urlsafe(24),
+        "tunnel_uuid": str(uuid_module.uuid4()),
+        "profile_secret": secrets.token_hex(16),
+    }
+
+def cmd_user_list(args):
+    s = load_state(args[0])
+    for user in all_users(s):
+        print(user["username"])
+
+def cmd_user_add(args):
+    path, username = args[0], args[1]
+    if not re.fullmatch(r"[A-Za-z0-9_-]{1,32}", username) or username == "default":
+        sys.exit("用户名只能用字母、数字、下划线和连字符（1-32 位），且不能是 default")
+    s = load_state(path)
+    if find_user(s, username) is not None:
+        sys.exit("用户已存在: " + username)
+    entry = {"username": username}
+    entry.update(new_credentials())
+    s.setdefault("users", []).append(entry)
+    save_state(path, s)
+
+def cmd_user_del(args):
+    path, username = args[0], args[1]
+    if username == "default":
+        sys.exit("默认用户不能删除；如需更换其凭据请用 sb rotate")
+    s = load_state(path)
+    users = s.get("users") or []
+    if not any(u["username"] == username for u in users):
+        sys.exit("用户不存在: " + username)
+    s["users"] = [u for u in users if u["username"] != username]
+    save_state(path, s)
+
+def cmd_users_rotate(args):
+    path = args[0]
+    s = load_state(path)
+    for user in s.get("users") or []:
+        user.update(new_credentials())
+    save_state(path, s)
+
+def cmd_profile_map(args):
+    # profile-map <state> <map_out>：密钥路径 -> 配置文件名
+    s = load_state(args[0])
+    mapping = {}
+    for user in all_users(s):
+        if user.get("profile_secret"):
+            mapping[user["profile_secret"]] = user["username"] + ".json"
+    atomic_write(args[1], json.dumps(mapping) + "\n", 0o640)
 
 def cmd_get(args):
     s = load_state(args[0])
@@ -763,6 +868,16 @@ if __name__ == "__main__":
         cmd_get(rest)
     elif cmd == "set":
         cmd_set(rest)
+    elif cmd == "user-list":
+        cmd_user_list(rest)
+    elif cmd == "user-add":
+        cmd_user_add(rest)
+    elif cmd == "user-del":
+        cmd_user_del(rest)
+    elif cmd == "users-rotate":
+        cmd_users_rotate(rest)
+    elif cmd == "profile-map":
+        cmd_profile_map(rest)
     else:
         sys.exit("unknown python helper command: " + cmd)
 PYEOF
@@ -904,19 +1019,19 @@ remove_cloudflared_service() {
 
 # 本机网关：监听 127.0.0.1:tunnel_port，cloudflared 转发到这里。
 # - WebSocket 升级请求转发到 tunnel_port+1 的 sing-box Tunnel 入站
-# - GET /<profile_secret> 返回 sing-box 客户端配置（供官方客户端扫码导入）
+# - GET /<某用户的 profile_secret> 返回该用户的 sing-box 客户端配置
 # - 其他请求一律 404
 write_profile_gateway() {
-  local tunnel_port="$1" profile_secret="$2"
+  local tunnel_port="$1"
   install -d -m 0700 "${STATE_DIR}"
   cat >"${PROFILE_GATEWAY_FILE}" <<'PYEOF'
 #!/usr/bin/env python3
-import os, socket, socketserver, sys, threading
+import json, os, socket, socketserver, sys, threading
 
 LISTEN_PORT = int(sys.argv[1])
 BACKEND_PORT = int(sys.argv[2])
-SECRET_PATH = "/" + sys.argv[3]
-PROFILE_FILE = sys.argv[4]
+MAP_FILE = sys.argv[3]
+PROFILES_DIR = sys.argv[4]
 
 def relay(a, b):
     try:
@@ -967,11 +1082,16 @@ class Handler(socketserver.BaseRequestHandler):
             t.start()
             relay(backend, self.request)
             return
-        if method == "GET" and path == SECRET_PATH:
+        if method == "GET" and path.startswith("/"):
+            body = None
             try:
-                with open(PROFILE_FILE, "rb") as f:
-                    body = f.read()
-            except OSError:
+                with open(MAP_FILE, "r", encoding="utf-8") as f:
+                    mapping = json.load(f)
+                filename = mapping.get(path[1:])
+                if filename and "/" not in filename:
+                    with open(os.path.join(PROFILES_DIR, filename), "rb") as f:
+                        body = f.read()
+            except (OSError, ValueError):
                 body = None
             if body is not None:
                 resp = (b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\n"
@@ -996,7 +1116,7 @@ After=network.target ${SERVICE_NAME}.service
 [Service]
 Type=simple
 User=${SERVICE_USER}
-ExecStart=/usr/bin/python3 ${PROFILE_GATEWAY_FILE} ${tunnel_port} $((tunnel_port + 1)) ${profile_secret} ${PROFILE_COPY_FILE}
+ExecStart=/usr/bin/python3 ${PROFILE_GATEWAY_FILE} ${tunnel_port} $((tunnel_port + 1)) ${PROFILE_MAP_FILE} ${PROFILES_DIR}
 Restart=on-failure
 RestartSec=5s
 NoNewPrivileges=true
@@ -1026,8 +1146,27 @@ EOF
 
 remove_profile_gateway() {
   systemctl disable --now "${PROFILE_SERVICE_NAME}" >/dev/null 2>&1 || true
-  rm -f "${PROFILE_UNIT_FILE}" "${PROFILE_GATEWAY_FILE}" "${PROFILE_COPY_FILE}"
+  rm -f "${PROFILE_UNIT_FILE}" "${PROFILE_GATEWAY_FILE}" "${PROFILE_COPY_FILE}" "${PROFILE_MAP_FILE}"
+  rm -rf "${PROFILES_DIR}"
   systemctl daemon-reload >/dev/null 2>&1 || true
+}
+
+# 把每个用户的客户端配置同步到网关可读目录，并生成密钥路径映射。
+sync_profiles() {
+  install -d -o root -g "${SERVICE_USER}" -m 0750 "${PROFILES_DIR}"
+  local username src
+  while IFS= read -r username; do
+    if [[ "${username}" == "default" ]]; then
+      src="${CLIENT_DIR}/sing-box-client.json"
+    else
+      src="${CLIENT_DIR}/users/${username}/sing-box-client.json"
+    fi
+    [[ -f "${src}" ]] && install -o root -g "${SERVICE_USER}" -m 0640 \
+      "${src}" "${PROFILES_DIR}/${username}.json"
+  done < <(run_python user-list "${STATE_FILE}")
+  run_python profile-map "${STATE_FILE}" "${PROFILE_MAP_FILE}"
+  chown root:"${SERVICE_USER}" "${PROFILE_MAP_FILE}" 2>/dev/null || true
+  chmod 640 "${PROFILE_MAP_FILE}"
 }
 
 # 验证 Tunnel 备用节点：cloudflared 在运行，且经 Cloudflare 域名能完成
@@ -1550,6 +1689,10 @@ do_install() {
   local cert_sha
   cert_sha="$(cert_fingerprint "${work}/cert.pem")"
 
+  # 先带入旧状态（保留多用户列表），再覆盖顶层字段。
+  if [[ ${have_state} -eq 1 ]]; then
+    cp -a "${STATE_FILE}" "${work}/state.json"
+  fi
   run_python set "${work}/state.json" \
     host "${host}" name "${name}" sni "${sni}" \
     reality_port "${reality_port}" hy2_port "${hy2_port}" \
@@ -1562,6 +1705,9 @@ do_install() {
     tunnel_host "${tunnel_host}" tunnel_port "${tunnel_port}" \
     tunnel_uuid "${tunnel_uuid}" tunnel_path "${tunnel_path}" \
     profile_secret "${profile_secret}"
+  if [[ ${ROTATE} -eq 1 ]]; then
+    run_python users-rotate "${work}/state.json"
+  fi
 
   install -d -m 0700 "${work}/clients"
   run_python render "${work}/state.json" "${work}/config.json" "${work}/clients" \
@@ -1635,9 +1781,8 @@ do_install() {
   fi
 
   if [[ -n "${tunnel_host}" ]]; then
-    install -o root -g "${SERVICE_USER}" -m 0640 \
-      "${CLIENT_DIR}/sing-box-client.json" "${PROFILE_COPY_FILE}"
-    write_profile_gateway "${tunnel_port}" "${profile_secret}" \
+    sync_profiles
+    write_profile_gateway "${tunnel_port}" \
       || warn "本机配置网关启动失败，sing-box 扫码导入可能不可用；查看日志：journalctl -u ${PROFILE_SERVICE_NAME} -n 50 --no-pager"
     log "启动 cloudflared（Tunnel 备用节点 ${tunnel_host} -> 127.0.0.1:${tunnel_port}）..."
     if write_cloudflared_service "${tunnel_token}"; then
@@ -1691,13 +1836,87 @@ do_qr() {
   require_installed
   command -v qrencode >/dev/null 2>&1 || die "缺少 qrencode，请重新运行 install 或 apt install qrencode。"
   # 二维码只支持 sing-box 官方客户端：远程配置导入链接，一次导入全部节点。
-  local import_link
-  import_link="$(run_python links "${STATE_FILE}" | grep -m1 '^sing-box://' || true)"
+  local username="${1:-default}" import_link
+  import_link="$(run_python links "${STATE_FILE}" "${username}" | grep -m1 '^sing-box://' || true)"
   [[ -n "${import_link}" ]] \
     || die "sing-box 扫码导入需要启用 Tunnel 备用节点（配置经隧道域名提供），或用 --singbox-profile-url 指定你已托管的配置地址。启用示例：sudo bash ${SCRIPT_NAME} install --tunnel-host sb1.example.com"
-  echo "用 sing-box 客户端扫描下面的二维码，导入全部节点："
+  echo "用 sing-box 客户端扫描下面的二维码，导入用户 ${username} 的全部节点："
   qrencode -t ANSIUTF8 -m 2 "${import_link}"
   echo "注意：二维码含配置下载密钥，不要截图分享给别人。"
+}
+
+# 用户增删后重新生成配置并重启服务；失败回滚状态与配置。
+apply_user_change() {
+  local work
+  work="$(mktemp -d)"
+  run_python render "${STATE_FILE}" "${work}/config.json" "${CLIENT_DIR}" \
+    "${CERT_FILE}" "${KEY_FILE}" "${CERT_FILE}" \
+    && sing-box check -c "${work}/config.json" \
+    && install -o root -g "${SERVICE_USER}" -m 0640 "${work}/config.json" "${CONFIG_FILE}" \
+    && systemctl restart "${SERVICE_NAME}" \
+    && verify_listening "$(state_get reality_port)" "$(state_get hy2_port)"
+  local rc=$?
+  rm -rf "${work}"
+  if [[ ${rc} -eq 0 && -n "$(state_get tunnel_host)" ]]; then
+    sync_profiles
+    systemctl restart "${PROFILE_SERVICE_NAME}" >/dev/null 2>&1 || true
+  fi
+  return ${rc}
+}
+
+do_user() {
+  require_installed
+  check_os
+  local action="${1:-list}" username="${2:-}"
+  case "${action}" in
+    list)
+      echo "用户列表:"
+      run_python user-list "${STATE_FILE}" | sed 's/^/  /'
+      ;;
+    add|del)
+      [[ -n "${username}" ]] || die "用法: sb user ${action} <名称>"
+      acquire_lock
+      local backup_state backup_config
+      backup_state="$(mktemp)"; backup_config="$(mktemp)"
+      cp -a "${STATE_FILE}" "${backup_state}"
+      cp -a "${CONFIG_FILE}" "${backup_config}"
+      if ! run_python "user-${action}" "${STATE_FILE}" "${username}"; then
+        rm -f "${backup_state}" "${backup_config}"
+        exit 1
+      fi
+      if [[ "${action}" == "del" ]]; then
+        rm -rf "${CLIENT_DIR}/users/${username}" "${PROFILES_DIR}/${username}.json"
+      fi
+      if apply_user_change; then
+        rm -f "${backup_state}" "${backup_config}"
+        if [[ "${action}" == "add" ]]; then
+          log "用户 ${username} 已添加。他的节点链接:"
+          run_python links "${STATE_FILE}" "${username}" | grep -v '^sing-box://' || true
+          echo "他的 sing-box 导入二维码: sb user qr ${username}"
+        else
+          log "用户 ${username} 已删除，他的链接和二维码立即失效。"
+        fi
+      else
+        warn "应用用户变更失败，正在回滚..."
+        install -o root -g root -m 0600 "${backup_state}" "${STATE_FILE}"
+        install -o root -g "${SERVICE_USER}" -m 0640 "${backup_config}" "${CONFIG_FILE}"
+        rm -f "${backup_state}" "${backup_config}"
+        systemctl restart "${SERVICE_NAME}" >/dev/null 2>&1 || true
+        die "用户变更未生效，已回滚。查看日志: journalctl -u ${SERVICE_NAME} -n 50 --no-pager"
+      fi
+      ;;
+    show)
+      [[ -n "${username}" ]] || die "用法: sb user show <名称>"
+      run_python links "${STATE_FILE}" "${username}"
+      ;;
+    qr)
+      [[ -n "${username}" ]] || die "用法: sb user qr <名称>"
+      do_qr "${username}"
+      ;;
+    *)
+      die "用法: sb user add|list|show|qr|del [名称]"
+      ;;
+  esac
 }
 
 do_status() {
@@ -1772,7 +1991,7 @@ main() {
     shift
   fi
 
-  local qr_target=""
+  local -a positionals=()
   while [[ $# -gt 0 ]]; do
     case "$1" in
       --host) OPT_HOST="${2:?--host 需要参数}"; shift 2 ;;
@@ -1794,10 +2013,10 @@ main() {
       --purge-package) OPT_PURGE_PACKAGE=1; shift ;;
       --yes|-y) OPT_YES=1; shift ;;
       --help|-h) usage; exit 0 ;;
-      all|profile)
-        [[ "${command}" == "qr" ]] || die "未知参数：$1"
-        qr_target="$1"; shift ;;
-      *) die "未知参数：$1（运行 ${SCRIPT_NAME} help 查看用法）" ;;
+      -*)
+        die "未知参数：$1（运行 ${SCRIPT_NAME} help 查看用法）" ;;
+      *)
+        positionals+=("$1"); shift ;;
     esac
   done
 
@@ -1806,7 +2025,8 @@ main() {
     install) require_root "${original_args[@]}"; do_install ;;
     rotate) ROTATE=1; require_root "${original_args[@]}"; do_install ;;
     show) require_root "${original_args[@]}"; do_show ;;
-    qr) require_root "${original_args[@]}"; do_qr ;;
+    qr) require_root "${original_args[@]}"; do_qr "${positionals[0]:-default}" ;;
+    user) require_root "${original_args[@]}"; do_user "${positionals[@]}" ;;
     status) require_root "${original_args[@]}"; do_status ;;
     update) require_root "${original_args[@]}"; do_update ;;
     uninstall) require_root "${original_args[@]}"; do_uninstall ;;
