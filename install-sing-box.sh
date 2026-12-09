@@ -1,0 +1,1360 @@
+#!/usr/bin/env bash
+# install-sing-box.sh
+# Debian / Ubuntu sing-box 服务端一键安装与配置脚本
+#
+# 默认只启用两个入站（不含 Shadowsocks）：
+#   1) VLESS + REALITY + XTLS Vision (TCP，随机非常用端口)
+#   2) Hysteria2 + Salamander 混淆 (UDP，随机非常用端口，自签证书指纹锁定)
+#
+# 客户端产物（默认 /root/sing-box-clients，权限 700）：
+#   links.txt                  v2rayN / Clash Verge 可粘贴导入的节点链接
+#   subscription-base64.txt    两条链接的 Base64 订阅内容
+#   clash-verge.yaml           Clash Verge (Mihomo) 本地配置
+#   sing-box-client.json       sing-box 官方客户端本地配置
+#   qr/*.png                   两条节点链接的二维码
+#
+# 安全要点：
+#   - 只使用 SagerNet 官方 APT 仓库，并校验仓库签名公钥指纹
+#   - 所有凭据随机生成；配置文件与客户端文件严格限制权限
+#   - Hysteria2 不使用无条件跳过证书校验，而是锁定证书 SHA-256 指纹
+#   - sing-box 以专用系统用户运行，并启用 systemd 沙箱加固
+#   - 默认拒绝代理访问私网地址，并拒绝出站 SMTP 端口（防滥用）
+#   - 重复运行 install 会保留原有端口和凭据；rotate 才会全部轮换
+
+set -Eeuo pipefail
+umask 077
+
+readonly SCRIPT_NAME="$(basename "$0")"
+readonly CONFIG_DIR="/etc/sing-box"
+readonly CONFIG_FILE="${CONFIG_DIR}/config.json"
+readonly CERT_FILE="${CONFIG_DIR}/hysteria2-cert.pem"
+readonly KEY_FILE="${CONFIG_DIR}/hysteria2-key.pem"
+readonly STATE_DIR="/etc/sing-box-installer"
+readonly STATE_FILE="${STATE_DIR}/state.json"
+readonly BACKUP_DIR="${STATE_DIR}/backups"
+readonly CLIENT_DIR="/root/sing-box-clients"
+readonly SERVICE_NAME="sing-box"
+readonly SERVICE_USER="sing-box"
+readonly OVERRIDE_DIR="/etc/systemd/system/sing-box.service.d"
+readonly OVERRIDE_FILE="${OVERRIDE_DIR}/10-hardening.conf"
+readonly SYSCTL_FILE="/etc/sysctl.d/99-sing-box-proxy.conf"
+readonly APT_KEY_FILE="/etc/apt/keyrings/sagernet.asc"
+readonly APT_SOURCE_FILE="/etc/apt/sources.list.d/sagernet.sources"
+readonly APT_KEY_FINGERPRINT="2C317FBD5D886B4E89BAE8DA6D9152172A2B2F0C"
+readonly PORT_MIN=20000
+readonly PORT_MAX=29999
+
+# 可由命令行覆盖的选项
+OPT_HOST=""
+OPT_NAME=""
+OPT_SNI=""
+OPT_REALITY_PORT=""
+OPT_HY2_PORT=""
+OPT_BANDWIDTH="0"
+OPT_BANDWIDTH_SET=0
+OPT_PROFILE_URL=""
+OPT_YES=0
+OPT_SKIP_SNI_CHECK=0
+OPT_NO_FIREWALL=0
+OPT_NO_SYSCTL=0
+OPT_ALLOW_SMTP=0
+OPT_ALLOW_NEW_APT_KEY=0
+OPT_PURGE_PACKAGE=0
+ROTATE=0
+
+log()  { printf '\033[1;32m[+]\033[0m %s\n' "$*"; }
+warn() { printf '\033[1;33m[!]\033[0m %s\n' "$*" >&2; }
+die()  { printf '\033[1;31m[x]\033[0m %s\n' "$*" >&2; exit 1; }
+
+usage() {
+  cat <<EOF
+用法:
+  sudo bash ${SCRIPT_NAME} [命令] [选项]
+
+命令:
+  install    安装/更新并配置 sing-box（默认命令，重复运行保留原凭据）
+  show       显示节点链接和客户端文件位置
+  qr         在终端显示二维码: qr [all|vless|hy2|profile]
+  status     查看服务状态和监听端口
+  update     只更新 sing-box 程序包并重启服务
+  rotate     轮换全部端口、凭据和 Hysteria2 证书（旧链接立即失效）
+  uninstall  卸载本脚本的配置；加 --purge-package 同时卸载 sing-box 程序包
+  help       显示本帮助
+
+install / rotate 选项:
+  --host <域名或IP>          客户端连接地址；不填则自动探测公网 IPv4
+  --name <名称>              节点名前缀，默认取主机名
+  --sni <域名>               REALITY 伪装目标 / Hysteria2 SNI；不填则自动挑选并实测
+  --reality-port <端口>      指定 VLESS 端口；默认随机 ${PORT_MIN}-${PORT_MAX}
+  --hy2-port <端口>          指定 Hysteria2 端口；默认随机 ${PORT_MIN}-${PORT_MAX}
+  --bandwidth <Mbps>         Hysteria2 Brutal 带宽目标；默认 0 = 使用 BBR（更稳、更公平）
+  --singbox-profile-url <URL> 你已托管的 sing-box JSON 的 HTTPS 地址，
+                              脚本会额外生成 sing-box:// 远程配置导入二维码
+  --allow-smtp               允许经代理发送 SMTP（默认拒绝 25/465/587 出站）
+  --skip-sni-check           跳过 REALITY 目标站点的 TLS 1.3 / h2 实测
+  --no-firewall              不自动修改 ufw / firewalld
+  --no-sysctl                不写入 BBR 与网络缓冲区优化
+  --allow-new-apt-key        官方仓库签名公钥指纹变化时仍继续（请先自行核实）
+  --yes                      不询问确认
+
+示例:
+  sudo bash ${SCRIPT_NAME} install
+  sudo bash ${SCRIPT_NAME} install --host proxy.example.com --name Tokyo
+  sudo bash ${SCRIPT_NAME} install --host 203.0.113.10 --bandwidth 100
+  sudo bash ${SCRIPT_NAME} qr vless
+  sudo bash ${SCRIPT_NAME} rotate --yes
+
+注意:
+  - 云服务器安全组/防火墙仍需放行脚本输出的 TCP 与 UDP 端口。
+  - REALITY 使用非常用端口是按需求做的取舍；若只追求伪装效果，443 通常更像普通 HTTPS。
+  - links.txt、clash-verge.yaml、sing-box-client.json 和二维码都含凭据，不要公开分享。
+EOF
+}
+
+require_root() {
+  if [[ ${EUID} -ne 0 ]]; then
+    if command -v sudo >/dev/null 2>&1 && [[ -f "$0" ]]; then
+      exec sudo bash "$0" "$@"
+    fi
+    die "请使用 root 运行，或在命令前加 sudo。"
+  fi
+}
+
+check_os() {
+  [[ -r /etc/os-release ]] || die "无法识别操作系统：缺少 /etc/os-release。"
+  # shellcheck disable=SC1091
+  . /etc/os-release
+  case "${ID:-}" in
+    debian|ubuntu) ;;
+    *)
+      if [[ " ${ID_LIKE:-} " != *" debian "* ]]; then
+        die "本脚本只支持 Debian / Ubuntu，当前系统为 ${PRETTY_NAME:-未知}。"
+      fi
+      ;;
+  esac
+  command -v apt-get >/dev/null 2>&1 || die "未找到 apt-get。"
+  command -v systemctl >/dev/null 2>&1 || die "未找到 systemctl，本脚本需要 systemd。"
+  [[ -d /run/systemd/system ]] || warn "当前环境似乎不是由 systemd 管理，服务启动可能失败。"
+}
+
+confirm() {
+  local prompt="$1"
+  [[ ${OPT_YES} -eq 1 ]] && return 0
+  if [[ ! -t 0 ]]; then
+    die "需要确认但当前不是交互终端；确认无误后加 --yes 重试。"
+  fi
+  local answer=""
+  read -r -p "${prompt} [y/N] " answer
+  [[ "${answer}" =~ ^[Yy]([Ee][Ss])?$ ]]
+}
+
+acquire_lock() {
+  if command -v flock >/dev/null 2>&1; then
+    exec 9>/run/lock/sing-box-installer.lock
+    flock -n 9 || die "另一个 sing-box 安装/配置进程正在运行。"
+  fi
+}
+
+validate_port() {
+  local port="$1" label="$2"
+  [[ "${port}" =~ ^[0-9]+$ ]] || die "${label} 端口必须是数字：${port}"
+  (( port >= 1 && port <= 65535 )) || die "${label} 端口超出范围：${port}"
+}
+
+validate_host() {
+  local host="$1"
+  [[ -n "${host}" ]] || die "host 不能为空。"
+  [[ "${host}" != *"://"* && "${host}" != *"/"* && "${host}" != *" "* ]] \
+    || die "host 只填域名或 IP，不要带协议、路径或端口：${host}"
+  if [[ "${host}" == *":"* ]]; then
+    # IPv6 地址（不带方括号）
+    [[ "${host}" =~ ^[0-9A-Fa-f:]+$ ]] || die "IPv6 地址格式不正确：${host}"
+  else
+    [[ "${host}" =~ ^[A-Za-z0-9._-]+$ ]] || die "host 格式不正确：${host}"
+  fi
+}
+
+validate_sni() {
+  local sni="$1"
+  [[ "${sni}" =~ ^[A-Za-z0-9]([A-Za-z0-9-]*[A-Za-z0-9])?(\.[A-Za-z0-9]([A-Za-z0-9-]*[A-Za-z0-9])?)+$ ]] \
+    || die "SNI 必须是完整域名：${sni}"
+}
+
+port_in_use() {
+  local port="$1"
+  python3 - "${port}" <<'PY'
+import socket, sys
+port = int(sys.argv[1])
+for family, addr in ((socket.AF_INET, "0.0.0.0"), (socket.AF_INET6, "::")):
+    for sock_type in (socket.SOCK_STREAM, socket.SOCK_DGRAM):
+        s = socket.socket(family, sock_type)
+        try:
+            if family == socket.AF_INET6:
+                s.setsockopt(socket.IPPROTO_IPV6, socket.IPV6_V6ONLY, 1)
+            s.bind((addr, port))
+        except OSError:
+            sys.exit(0)   # 已占用
+        finally:
+            s.close()
+sys.exit(1)               # 空闲
+PY
+}
+
+random_free_port() {
+  local exclude="${1:-}" port tries=0
+  while (( tries < 200 )); do
+    port="$(python3 -c 'import secrets; print(secrets.randbelow(10000) + 20000)')"
+    if [[ "${port}" != "${exclude}" ]] && ! port_in_use "${port}"; then
+      printf '%s\n' "${port}"
+      return 0
+    fi
+    tries=$((tries + 1))
+  done
+  die "无法在 ${PORT_MIN}-${PORT_MAX} 范围内找到空闲端口。"
+}
+
+random_token() {
+  # $1 = 随机字节数；输出 URL 安全的 Base64（无填充）
+  python3 - "$1" <<'PY'
+import base64, secrets, sys
+print(base64.urlsafe_b64encode(secrets.token_bytes(int(sys.argv[1]))).decode().rstrip("="))
+PY
+}
+
+# ---------------------------------------------------------------------------
+# 内嵌 Python：状态文件、服务端配置、客户端产物与链接的生成
+# ---------------------------------------------------------------------------
+run_python() {
+  python3 - "$@" <<'PYEOF'
+import base64
+import json
+import os
+import sys
+from urllib.parse import quote, urlencode
+
+def load_state(path):
+    with open(path, "r", encoding="utf-8") as f:
+        return json.load(f)
+
+def atomic_write(path, content, mode=0o600):
+    directory = os.path.dirname(path)
+    os.makedirs(directory, exist_ok=True)
+    tmp = path + ".tmp"
+    with open(tmp, "w", encoding="utf-8", newline="\n") as f:
+        f.write(content)
+        f.flush()
+        os.fsync(f.fileno())
+    os.chmod(tmp, mode)
+    os.replace(tmp, path)
+
+def host_for_url(host):
+    return "[%s]" % host if ":" in host and not host.startswith("[") else host
+
+def build_links(s):
+    host = host_for_url(s["host"])
+    name = s["name"]
+    vless_q = urlencode({
+        "encryption": "none",
+        "flow": "xtls-rprx-vision",
+        "security": "reality",
+        "sni": s["sni"],
+        "fp": "chrome",
+        "pbk": s["reality_public_key"],
+        "sid": s["reality_short_id"],
+        "type": "tcp",
+        "headerType": "none",
+    })
+    vless = "vless://%s@%s:%d?%s#%s" % (
+        s["uuid"], host, s["reality_port"], vless_q,
+        quote(name + "-Reality", safe=""))
+    hy2_params = {
+        "sni": s["sni"],
+        # insecure=1 在这里只表示不走公共 CA 信任链；
+        # 真正的身份校验由 pinSHA256 证书指纹锁定完成。
+        "insecure": "1",
+        "pinSHA256": s["cert_sha256"],
+        "obfs": "salamander",
+        "obfs-password": s["hy2_obfs_password"],
+    }
+    if s.get("bandwidth_mbps"):
+        hy2_params["up"] = str(s["bandwidth_mbps"])
+        hy2_params["down"] = str(s["bandwidth_mbps"])
+    hy2 = "hysteria2://%s@%s:%d/?%s#%s" % (
+        quote(s["hy2_password"], safe=""), host, s["hy2_port"],
+        urlencode(hy2_params), quote(name + "-Hysteria2", safe=""))
+    return vless, hy2
+
+def server_config(s, cert_path, key_path):
+    hy2 = {
+        "type": "hysteria2",
+        "tag": "hysteria2-in",
+        "listen": "::",
+        "listen_port": s["hy2_port"],
+        "obfs": {"type": "salamander", "password": s["hy2_obfs_password"]},
+        "users": [{"name": s["name"], "password": s["hy2_password"]}],
+        "tls": {
+            "enabled": True,
+            "server_name": s["sni"],
+            "alpn": ["h3"],
+            "certificate_path": cert_path,
+            "key_path": key_path,
+        },
+        "masquerade": {
+            "type": "proxy",
+            "url": "https://" + s["sni"],
+            "rewrite_host": True,
+        },
+    }
+    if s.get("bandwidth_mbps"):
+        hy2["up_mbps"] = s["bandwidth_mbps"]
+        hy2["down_mbps"] = s["bandwidth_mbps"]
+    else:
+        # 不设置带宽并忽略客户端带宽 => 使用 BBR，行为更接近普通 QUIC。
+        hy2["ignore_client_bandwidth"] = True
+
+    rules = [{"ip_is_private": True, "action": "reject"}]
+    if not s.get("allow_smtp"):
+        rules.append({"port": [25, 465, 587], "action": "reject"})
+
+    return {
+        "log": {"level": "info", "timestamp": True},
+        "inbounds": [
+            {
+                "type": "vless",
+                "tag": "vless-reality-in",
+                "listen": "::",
+                "listen_port": s["reality_port"],
+                "users": [{
+                    "name": s["name"],
+                    "uuid": s["uuid"],
+                    "flow": "xtls-rprx-vision",
+                }],
+                "tls": {
+                    "enabled": True,
+                    "server_name": s["sni"],
+                    "reality": {
+                        "enabled": True,
+                        "handshake": {
+                            "server": s["sni"],
+                            "server_port": 443,
+                        },
+                        "private_key": s["reality_private_key"],
+                        "short_id": [s["reality_short_id"]],
+                        "max_time_difference": "1m",
+                    },
+                },
+            },
+            hy2,
+        ],
+        "route": {"rules": rules},
+    }
+
+def client_outbounds(s, cert_pem):
+    vless = {
+        "type": "vless",
+        "tag": "vless-reality",
+        "server": s["host"],
+        "server_port": s["reality_port"],
+        "uuid": s["uuid"],
+        "flow": "xtls-rprx-vision",
+        "tls": {
+            "enabled": True,
+            "server_name": s["sni"],
+            "utls": {"enabled": True, "fingerprint": "chrome"},
+            "reality": {
+                "enabled": True,
+                "public_key": s["reality_public_key"],
+                "short_id": s["reality_short_id"],
+            },
+        },
+    }
+    hy2 = {
+        "type": "hysteria2",
+        "tag": "hysteria2",
+        "server": s["host"],
+        "server_port": s["hy2_port"],
+        "obfs": {"type": "salamander", "password": s["hy2_obfs_password"]},
+        "password": s["hy2_password"],
+        "tls": {
+            "enabled": True,
+            "server_name": s["sni"],
+            "alpn": ["h3"],
+            # 内嵌服务端自签证书本身做精确校验，不使用 insecure。
+            "certificate": cert_pem,
+        },
+    }
+    if s.get("bandwidth_mbps"):
+        hy2["up_mbps"] = s["bandwidth_mbps"]
+        hy2["down_mbps"] = s["bandwidth_mbps"]
+    return vless, hy2
+
+def singbox_client_config(s, cert_pem):
+    vless, hy2 = client_outbounds(s, cert_pem)
+    return {
+        "log": {"level": "info", "timestamp": True},
+        "dns": {
+            "servers": [
+                {"type": "tls", "tag": "remote", "server": "8.8.8.8"},
+                {"type": "local", "tag": "local"},
+            ],
+            "final": "remote",
+        },
+        "inbounds": [{
+            "type": "tun",
+            "tag": "tun-in",
+            "address": ["172.19.0.1/30", "fdfe:dcba:9876::1/126"],
+            "auto_route": True,
+            "strict_route": True,
+        }],
+        "outbounds": [
+            {
+                "type": "selector",
+                "tag": "proxy",
+                "outbounds": ["auto", "vless-reality", "hysteria2", "direct"],
+                "default": "auto",
+            },
+            {
+                "type": "urltest",
+                "tag": "auto",
+                "outbounds": ["vless-reality", "hysteria2"],
+                "url": "https://www.gstatic.com/generate_204",
+                "interval": "3m",
+                "tolerance": 50,
+            },
+            vless,
+            hy2,
+            {"type": "direct", "tag": "direct"},
+        ],
+        "route": {
+            "rules": [
+                {"action": "sniff"},
+                {"protocol": "dns", "action": "hijack-dns"},
+                {"ip_is_private": True, "outbound": "direct"},
+            ],
+            "final": "proxy",
+            "auto_detect_interface": True,
+            "default_domain_resolver": "local",
+        },
+        "experimental": {"cache_file": {"enabled": True}},
+    }
+
+def yaml_quote(value):
+    return json.dumps(str(value), ensure_ascii=False)
+
+def clash_yaml(s):
+    name = s["name"]
+    vless_name = name + "-Reality"
+    hy2_name = name + "-Hysteria2"
+    lines = [
+        "# Clash Verge (Mihomo) 本地配置，由 install-sing-box.sh 生成",
+        "# 含节点凭据，请勿公开分享。",
+        "mixed-port: %d" % s["clash_port"],
+        "allow-lan: false",
+        "bind-address: 127.0.0.1",
+        "mode: rule",
+        "log-level: info",
+        "ipv6: true",
+        "unified-delay: true",
+        "tcp-concurrent: true",
+        "dns:",
+        "  enable: true",
+        "  listen: 127.0.0.1:%d" % s["clash_dns_port"],
+        "  ipv6: true",
+        "  enhanced-mode: fake-ip",
+        "  fake-ip-range: 198.18.0.1/16",
+        "  fake-ip-filter:",
+        "    - \"*.lan\"",
+        "    - \"*.local\"",
+        "  default-nameserver:",
+        "    - 223.5.5.5",
+        "    - 119.29.29.29",
+        "  proxy-server-nameserver:",
+        "    - https://dns.alidns.com/dns-query",
+        "    - https://doh.pub/dns-query",
+        "  nameserver:",
+        "    - https://dns.google/dns-query",
+        "    - https://cloudflare-dns.com/dns-query",
+        "proxies:",
+        "  - name: " + yaml_quote(vless_name),
+        "    type: vless",
+        "    server: " + yaml_quote(s["host"]),
+        "    port: %d" % s["reality_port"],
+        "    uuid: " + yaml_quote(s["uuid"]),
+        "    network: tcp",
+        "    udp: true",
+        "    tls: true",
+        "    flow: xtls-rprx-vision",
+        "    servername: " + yaml_quote(s["sni"]),
+        "    client-fingerprint: chrome",
+        "    reality-opts:",
+        "      public-key: " + yaml_quote(s["reality_public_key"]),
+        "      short-id: " + yaml_quote(s["reality_short_id"]),
+        "  - name: " + yaml_quote(hy2_name),
+        "    type: hysteria2",
+        "    server: " + yaml_quote(s["host"]),
+        "    port: %d" % s["hy2_port"],
+        "    password: " + yaml_quote(s["hy2_password"]),
+        "    obfs: salamander",
+        "    obfs-password: " + yaml_quote(s["hy2_obfs_password"]),
+        "    sni: " + yaml_quote(s["sni"]),
+        "    alpn:",
+        "      - h3",
+        # fingerprint 锁定自签证书，因此不需要 skip-cert-verify。
+        "    skip-cert-verify: false",
+        "    fingerprint: " + yaml_quote(s["cert_sha256"]),
+    ]
+    if s.get("bandwidth_mbps"):
+        lines.append("    up: \"%d Mbps\"" % s["bandwidth_mbps"])
+        lines.append("    down: \"%d Mbps\"" % s["bandwidth_mbps"])
+    lines += [
+        "proxy-groups:",
+        "  - name: Proxy",
+        "    type: select",
+        "    proxies:",
+        "      - Auto",
+        "      - " + yaml_quote(vless_name),
+        "      - " + yaml_quote(hy2_name),
+        "      - DIRECT",
+        "  - name: Auto",
+        "    type: url-test",
+        "    url: https://www.gstatic.com/generate_204",
+        "    interval: 180",
+        "    tolerance: 50",
+        "    proxies:",
+        "      - " + yaml_quote(vless_name),
+        "      - " + yaml_quote(hy2_name),
+        "rules:",
+        "  - IP-CIDR,10.0.0.0/8,DIRECT,no-resolve",
+        "  - IP-CIDR,172.16.0.0/12,DIRECT,no-resolve",
+        "  - IP-CIDR,192.168.0.0/16,DIRECT,no-resolve",
+        "  - IP-CIDR,127.0.0.0/8,DIRECT,no-resolve",
+        "  - IP-CIDR6,::1/128,DIRECT,no-resolve",
+        "  - IP-CIDR6,fc00::/7,DIRECT,no-resolve",
+        "  - IP-CIDR6,fe80::/10,DIRECT,no-resolve",
+        "  - MATCH,Proxy",
+        "",
+    ]
+    return "\n".join(lines)
+
+def client_readme(s):
+    return """客户端导入说明（这些文件含凭据，不要公开分享）
+================================================
+
+v2rayN:
+  复制 links.txt 的两行，在 v2rayN 中选择“从剪贴板导入”。
+  也可以导入 subscription-base64.txt 的内容作为订阅内容。
+
+Clash Verge:
+  方法一（推荐）: 订阅/配置页面新建 Local 本地配置，选择 clash-verge.yaml。
+  方法二: 新建 Local 本地配置后用“编辑节点”粘贴 links.txt 的两行，
+          保存后检查 Hysteria2 节点的 fingerprint 是否被完整保留；
+          若被丢弃，请改用 clash-verge.yaml。
+
+sing-box 官方客户端:
+  导入 sing-box-client.json 作为本地配置；或扫描 qr/ 目录中的节点二维码
+  （支持分享链接扫码的客户端）。官方客户端的远程配置二维码需要一个
+  HTTPS 托管地址，可在安装时用 --singbox-profile-url 指定后生成。
+
+端口（请在云安全组放行）:
+  VLESS REALITY : {rp}/TCP
+  Hysteria2     : {hp}/UDP
+""".format(rp=s["reality_port"], hp=s["hy2_port"])
+
+def cmd_render(args):
+    # render <state> <server_config_out> <client_dir> <cert_path> <key_path> <cert_pem_file>
+    state_path, server_out, client_dir, cert_path, key_path, cert_pem_file = args
+    s = load_state(state_path)
+    with open(cert_pem_file, "r", encoding="utf-8") as f:
+        cert_pem = f.read().strip()
+    atomic_write(server_out,
+                 json.dumps(server_config(s, cert_path, key_path),
+                            ensure_ascii=False, indent=2) + "\n", 0o640)
+    os.makedirs(client_dir, exist_ok=True)
+    vless, hy2 = build_links(s)
+    atomic_write(os.path.join(client_dir, "links.txt"),
+                 vless + "\n" + hy2 + "\n")
+    atomic_write(os.path.join(client_dir, "subscription-base64.txt"),
+                 base64.b64encode((vless + "\n" + hy2 + "\n").encode()).decode() + "\n")
+    atomic_write(os.path.join(client_dir, "clash-verge.yaml"), clash_yaml(s))
+    atomic_write(os.path.join(client_dir, "sing-box-client.json"),
+                 json.dumps(singbox_client_config(s, cert_pem),
+                            ensure_ascii=False, indent=2) + "\n")
+    atomic_write(os.path.join(client_dir, "README.txt"), client_readme(s))
+    if s.get("profile_url"):
+        import_link = "sing-box://import-remote-profile?url=%s#%s" % (
+            quote(s["profile_url"], safe=""), quote(s["name"], safe=""))
+        atomic_write(os.path.join(client_dir, "sing-box-import-link.txt"),
+                     import_link + "\n")
+
+def cmd_links(args):
+    s = load_state(args[0])
+    vless, hy2 = build_links(s)
+    print(vless)
+    print(hy2)
+    if s.get("profile_url"):
+        print("sing-box://import-remote-profile?url=%s#%s" % (
+            quote(s["profile_url"], safe=""), quote(s["name"], safe="")))
+
+def cmd_get(args):
+    s = load_state(args[0])
+    value = s.get(args[1], "")
+    if isinstance(value, bool):
+        print("1" if value else "0")
+    else:
+        print(value)
+
+def cmd_set(args):
+    # set <state> <key> <value> [key value ...]；数字与布尔自动转换
+    path = args[0]
+    s = load_state(path) if os.path.exists(path) else {}
+    it = iter(args[1:])
+    for key in it:
+        raw = next(it)
+        if raw in ("true", "false"):
+            s[key] = (raw == "true")
+        elif raw.isdigit():
+            s[key] = int(raw)
+        else:
+            s[key] = raw
+    atomic_write(path, json.dumps(s, ensure_ascii=False, indent=2) + "\n", 0o600)
+
+if __name__ == "__main__":
+    cmd, rest = sys.argv[1], sys.argv[2:]
+    if cmd == "render":
+        cmd_render(rest)
+    elif cmd == "links":
+        cmd_links(rest)
+    elif cmd == "get":
+        cmd_get(rest)
+    elif cmd == "set":
+        cmd_set(rest)
+    else:
+        sys.exit("unknown python helper command: " + cmd)
+PYEOF
+}
+
+state_get() { run_python get "${STATE_FILE}" "$1"; }
+
+# ---------------------------------------------------------------------------
+# 软件包安装（SagerNet 官方 APT 仓库）
+# ---------------------------------------------------------------------------
+apt_install_prereqs() {
+  export DEBIAN_FRONTEND=noninteractive
+  log "更新软件包索引并安装基础依赖..."
+  apt-get update -qq
+  apt-get install -y -qq curl ca-certificates gnupg openssl qrencode python3 iproute2 >/dev/null
+}
+
+install_singbox_package() {
+  export DEBIAN_FRONTEND=noninteractive
+  install -d -m 0755 /etc/apt/keyrings
+  local tmp_key
+  tmp_key="$(mktemp)"
+  log "下载并校验 SagerNet 官方仓库签名公钥..."
+  curl -fsSL --retry 3 --connect-timeout 10 https://sing-box.app/gpg.key -o "${tmp_key}"
+  local fingerprint
+  fingerprint="$(gpg --batch --show-keys --with-colons "${tmp_key}" 2>/dev/null \
+    | awk -F: '$1 == "fpr" { print $10; exit }')"
+  if [[ "${fingerprint}" != "${APT_KEY_FINGERPRINT}" ]]; then
+    if [[ ${OPT_ALLOW_NEW_APT_KEY} -eq 1 ]]; then
+      warn "仓库公钥指纹为 ${fingerprint:-未知}，与脚本内置值不同；已按 --allow-new-apt-key 继续。"
+    else
+      die "仓库公钥指纹不匹配（得到 ${fingerprint:-未知}）。这可能是官方轮换了密钥，也可能是中间人攻击；请先通过官方渠道核实，再加 --allow-new-apt-key 重试。"
+    fi
+  fi
+  install -m 0644 "${tmp_key}" "${APT_KEY_FILE}"
+  rm -f "${tmp_key}"
+  cat >"${APT_SOURCE_FILE}" <<EOF
+Types: deb
+URIs: https://deb.sagernet.org/
+Suites: *
+Components: *
+Enabled: yes
+Signed-By: ${APT_KEY_FILE}
+EOF
+  # 旧版一键命令留下的 .list 文件会与 .sources 重复，移除以免 apt 警告。
+  if [[ -f /etc/apt/sources.list.d/sagernet.list ]] \
+     && grep -q 'deb\.sagernet\.org' /etc/apt/sources.list.d/sagernet.list; then
+    rm -f /etc/apt/sources.list.d/sagernet.list
+  fi
+  log "安装/更新 sing-box（官方稳定版）..."
+  apt-get update -qq
+  apt-get install -y -qq sing-box >/dev/null
+  command -v sing-box >/dev/null 2>&1 || die "sing-box 安装后仍未找到可执行文件。"
+  log "sing-box 版本：$(sing-box version | head -n 1)"
+}
+
+# ---------------------------------------------------------------------------
+# 主机地址与 REALITY 目标站点
+# ---------------------------------------------------------------------------
+detect_public_ipv4() {
+  local url ip
+  for url in https://api.ipify.org https://icanhazip.com https://ifconfig.me/ip; do
+    ip="$(curl -4 -fsSL --max-time 8 "${url}" 2>/dev/null | tr -d '[:space:]' || true)"
+    if [[ "${ip}" =~ ^([0-9]{1,3}\.){3}[0-9]{1,3}$ ]]; then
+      printf '%s\n' "${ip}"
+      return 0
+    fi
+  done
+  return 1
+}
+
+check_sni_target() {
+  # REALITY 目标需支持 TLS 1.3 并协商 h2；实测通过才使用。
+  local sni="$1" out
+  out="$(echo | timeout 10 openssl s_client -connect "${sni}:443" \
+        -servername "${sni}" -alpn h2 2>/dev/null || true)"
+  grep -qiE 'Protocol[[:space:]]*:[[:space:]]*TLSv1\.3' <<<"${out}" \
+    && grep -qiE 'ALPN protocol:[[:space:]]*h2' <<<"${out}"
+}
+
+pick_sni() {
+  local candidates=(
+    addons.mozilla.org
+    www.microsoft.com
+    www.apple.com
+    dl.google.com
+    www.amazon.com
+    www.bing.com
+  )
+  local shuffled sni
+  shuffled="$(printf '%s\n' "${candidates[@]}" | shuf)"
+  while IFS= read -r sni; do
+    printf '[+] 实测 REALITY 目标站点 %s ...\n' "${sni}" >&2
+    if check_sni_target "${sni}"; then
+      printf '%s\n' "${sni}"
+      return 0
+    fi
+    warn "${sni} 未通过 TLS 1.3 / h2 实测，换下一个。"
+  done <<<"${shuffled}"
+  return 1
+}
+
+# ---------------------------------------------------------------------------
+# Hysteria2 自签证书（ECDSA P-256，SAN = SNI，指纹锁定校验）
+# ---------------------------------------------------------------------------
+generate_cert() {
+  local sni="$1" cert_out="$2" key_out="$3"
+  openssl req -x509 -nodes -newkey ec -pkeyopt ec_paramgen_curve:prime256v1 \
+    -days 3650 -keyout "${key_out}" -out "${cert_out}" \
+    -subj "/CN=${sni}" \
+    -addext "subjectAltName=DNS:${sni}" \
+    -addext "basicConstraints=critical,CA:FALSE" \
+    -addext "keyUsage=critical,digitalSignature" \
+    -addext "extendedKeyUsage=serverAuth" >/dev/null 2>&1 \
+    || die "生成 Hysteria2 证书失败。"
+  chmod 640 "${cert_out}" "${key_out}"
+}
+
+cert_fingerprint() {
+  openssl x509 -in "$1" -noout -fingerprint -sha256 \
+    | sed 's/.*=//; s/://g' | tr 'A-F' 'a-f'
+}
+
+# ---------------------------------------------------------------------------
+# 系统优化与防火墙
+# ---------------------------------------------------------------------------
+apply_sysctl() {
+  [[ ${OPT_NO_SYSCTL} -eq 1 ]] && { warn "已按 --no-sysctl 跳过网络优化。"; return 0; }
+  local bbr_line=""
+  if grep -qw bbr /proc/sys/net/ipv4/tcp_available_congestion_control 2>/dev/null \
+     || modprobe tcp_bbr 2>/dev/null; then
+    bbr_line="net.ipv4.tcp_congestion_control = bbr"
+  else
+    warn "当前内核不支持 BBR，跳过拥塞控制设置（不影响代理使用）。"
+  fi
+  cat >"${SYSCTL_FILE}" <<EOF
+# 由 install-sing-box.sh 生成：代理服务器网络优化
+net.core.default_qdisc = fq
+${bbr_line}
+net.core.rmem_max = 67108864
+net.core.wmem_max = 67108864
+net.core.rmem_default = 8388608
+net.core.wmem_default = 8388608
+net.ipv4.tcp_rmem = 4096 87380 67108864
+net.ipv4.tcp_wmem = 4096 65536 67108864
+net.core.somaxconn = 8192
+net.ipv4.tcp_max_syn_backlog = 8192
+net.ipv4.tcp_fastopen = 3
+net.ipv4.tcp_mtu_probing = 1
+fs.file-max = 1048576
+EOF
+  sysctl -p "${SYSCTL_FILE}" >/dev/null 2>&1 \
+    || warn "部分 sysctl 参数应用失败（常见于容器/LXC 环境），已忽略。"
+  log "已写入网络优化：${SYSCTL_FILE}"
+}
+
+firewall_allow() {
+  local reality_port="$1" hy2_port="$2"
+  [[ ${OPT_NO_FIREWALL} -eq 1 ]] && { warn "已按 --no-firewall 跳过本机防火墙配置。"; return 0; }
+  if command -v ufw >/dev/null 2>&1 && ufw status 2>/dev/null | grep -qi '^Status: active'; then
+    ufw allow "${reality_port}/tcp" comment 'sing-box VLESS REALITY' >/dev/null
+    ufw allow "${hy2_port}/udp" comment 'sing-box Hysteria2' >/dev/null
+    log "已在 ufw 放行 ${reality_port}/TCP 与 ${hy2_port}/UDP。"
+  elif command -v firewall-cmd >/dev/null 2>&1 && firewall-cmd --state >/dev/null 2>&1; then
+    firewall-cmd --permanent --add-port="${reality_port}/tcp" >/dev/null
+    firewall-cmd --permanent --add-port="${hy2_port}/udp" >/dev/null
+    firewall-cmd --reload >/dev/null
+    log "已在 firewalld 放行 ${reality_port}/TCP 与 ${hy2_port}/UDP。"
+  else
+    warn "未检测到启用中的 ufw/firewalld，未修改本机防火墙；如有 nftables/iptables 规则或云安全组，请手动放行 ${reality_port}/TCP 与 ${hy2_port}/UDP。"
+  fi
+}
+
+firewall_remove() {
+  local reality_port="$1" hy2_port="$2"
+  [[ -n "${reality_port}" && -n "${hy2_port}" ]] || return 0
+  if command -v ufw >/dev/null 2>&1 && ufw status 2>/dev/null | grep -qi '^Status: active'; then
+    ufw delete allow "${reality_port}/tcp" >/dev/null 2>&1 || true
+    ufw delete allow "${hy2_port}/udp" >/dev/null 2>&1 || true
+  elif command -v firewall-cmd >/dev/null 2>&1 && firewall-cmd --state >/dev/null 2>&1; then
+    firewall-cmd --permanent --remove-port="${reality_port}/tcp" >/dev/null 2>&1 || true
+    firewall-cmd --permanent --remove-port="${hy2_port}/udp" >/dev/null 2>&1 || true
+    firewall-cmd --reload >/dev/null 2>&1 || true
+  fi
+}
+
+# ---------------------------------------------------------------------------
+# systemd 服务加固
+# ---------------------------------------------------------------------------
+ensure_service_user() {
+  if ! id "${SERVICE_USER}" >/dev/null 2>&1; then
+    useradd --system --home-dir /var/lib/sing-box \
+      --shell /usr/sbin/nologin "${SERVICE_USER}" \
+      || die "创建系统用户 ${SERVICE_USER} 失败。"
+  fi
+  install -d -o "${SERVICE_USER}" -g "${SERVICE_USER}" -m 0700 /var/lib/sing-box
+  install -d -o root -g "${SERVICE_USER}" -m 0750 "${CONFIG_DIR}"
+}
+
+write_service_override() {
+  local reality_port="$1" hy2_port="$2" bin capabilities=""
+  bin="$(command -v sing-box)"
+  # 非常用高端口不需要任何特权；只有用户指定了 <1024 端口时才授予绑定能力。
+  if (( reality_port < 1024 || hy2_port < 1024 )); then
+    capabilities="CAP_NET_BIND_SERVICE"
+  fi
+  install -d -m 0755 "${OVERRIDE_DIR}"
+  cat >"${OVERRIDE_FILE}" <<EOF
+# 由 install-sing-box.sh 生成：专用用户 + systemd 沙箱加固
+[Unit]
+After=network-online.target
+Wants=network-online.target
+StartLimitIntervalSec=0
+
+[Service]
+User=${SERVICE_USER}
+Group=${SERVICE_USER}
+UMask=0077
+WorkingDirectory=/var/lib/sing-box
+ExecStart=
+ExecStart=${bin} -D /var/lib/sing-box run -c ${CONFIG_FILE}
+ExecStartPre=${bin} check -c ${CONFIG_FILE}
+Restart=on-failure
+RestartSec=5s
+TimeoutStopSec=15s
+LimitNOFILE=1048576
+NoNewPrivileges=true
+PrivateTmp=true
+PrivateDevices=true
+ProtectSystem=strict
+ProtectHome=true
+ProtectKernelTunables=true
+ProtectKernelModules=true
+ProtectControlGroups=true
+ProtectClock=true
+ProtectHostname=true
+LockPersonality=true
+MemoryDenyWriteExecute=true
+RestrictRealtime=true
+RestrictSUIDSGID=true
+RemoveIPC=true
+SystemCallArchitectures=native
+CapabilityBoundingSet=${capabilities}
+AmbientCapabilities=${capabilities}
+ReadWritePaths=/var/lib/sing-box
+EOF
+  chmod 0644 "${OVERRIDE_FILE}"
+  systemctl daemon-reload
+}
+
+verify_listening() {
+  local reality_port="$1" hy2_port="$2" tries=0
+  while (( tries < 20 )); do
+    if systemctl is-active --quiet "${SERVICE_NAME}" \
+       && ss -H -lnt "sport = :${reality_port}" | grep -q . \
+       && ss -H -lnu "sport = :${hy2_port}" | grep -q .; then
+      return 0
+    fi
+    sleep 0.5
+    tries=$((tries + 1))
+  done
+  return 1
+}
+
+backup_existing() {
+  install -d -m 0700 "${BACKUP_DIR}"
+  local stamp
+  stamp="$(date +%Y%m%d-%H%M%S)"
+  [[ -f "${CONFIG_FILE}" ]] && cp -a "${CONFIG_FILE}" "${BACKUP_DIR}/config-${stamp}.json"
+  [[ -f "${STATE_FILE}" ]] && cp -a "${STATE_FILE}" "${BACKUP_DIR}/state-${stamp}.json"
+  [[ -f "${CERT_FILE}" ]] && cp -a "${CERT_FILE}" "${BACKUP_DIR}/cert-${stamp}.pem"
+  [[ -f "${KEY_FILE}" ]] && cp -a "${KEY_FILE}" "${BACKUP_DIR}/key-${stamp}.pem"
+  chmod 600 "${BACKUP_DIR}"/* 2>/dev/null || true
+}
+
+generate_qr_pngs() {
+  install -d -m 0700 "${CLIENT_DIR}/qr"
+  local links vless hy2 profile
+  links="$(run_python links "${STATE_FILE}")"
+  vless="$(sed -n '1p' <<<"${links}")"
+  hy2="$(sed -n '2p' <<<"${links}")"
+  profile="$(sed -n '3p' <<<"${links}")"
+  qrencode -o "${CLIENT_DIR}/qr/vless-reality.png" -s 8 -m 2 "${vless}"
+  qrencode -o "${CLIENT_DIR}/qr/hysteria2.png" -s 8 -m 2 "${hy2}"
+  if [[ -n "${profile}" ]]; then
+    qrencode -o "${CLIENT_DIR}/qr/sing-box-profile.png" -s 8 -m 2 "${profile}"
+  else
+    rm -f "${CLIENT_DIR}/qr/sing-box-profile.png"
+  fi
+  chmod 600 "${CLIENT_DIR}/qr"/*.png
+}
+
+print_summary() {
+  local links
+  links="$(run_python links "${STATE_FILE}")"
+  echo
+  echo "=================================================================="
+  echo " sing-box 已启动：VLESS REALITY $(state_get reality_port)/TCP + Hysteria2 $(state_get hy2_port)/UDP"
+  echo " 请确认云安全组/本机防火墙已放行以上两个端口。"
+  echo "=================================================================="
+  echo
+  echo "节点链接（v2rayN 从剪贴板导入；Clash Verge 本地配置编辑节点粘贴）:"
+  echo "${links}" | sed -n '1,2p'
+  if [[ -n "$(sed -n '3p' <<<"${links}")" ]]; then
+    echo
+    echo "sing-box 远程配置导入链接:"
+    echo "${links}" | sed -n '3p'
+  fi
+  echo
+  echo "客户端文件目录：${CLIENT_DIR}（含凭据，权限已收紧）"
+  echo "  links.txt / subscription-base64.txt / clash-verge.yaml"
+  echo "  sing-box-client.json / qr/vless-reality.png / qr/hysteria2.png"
+  echo
+  echo "查看二维码：sudo bash ${SCRIPT_NAME} qr all"
+  echo "轮换凭据：sudo bash ${SCRIPT_NAME} rotate"
+}
+
+# 软件包自带的空配置（无入站）可以直接覆盖，不必打扰用户确认。
+config_is_trivial() {
+  python3 - "${CONFIG_FILE}" <<'PY'
+import json, sys
+try:
+    with open(sys.argv[1], encoding="utf-8") as f:
+        data = json.load(f)
+except Exception:
+    sys.exit(1)
+sys.exit(0 if isinstance(data, dict) and not data.get("inbounds") else 1)
+PY
+}
+
+# ---------------------------------------------------------------------------
+# install / rotate 主流程
+# ---------------------------------------------------------------------------
+do_install() {
+  check_os
+  acquire_lock
+  apt_install_prereqs
+  install_singbox_package
+  ensure_service_user
+  install -d -m 0700 "${STATE_DIR}" "${BACKUP_DIR}"
+
+  local have_state=0
+  [[ -f "${STATE_FILE}" ]] && have_state=1
+
+  if [[ ${have_state} -eq 0 && -f "${CONFIG_FILE}" && -s "${CONFIG_FILE}" ]] \
+     && ! config_is_trivial; then
+    warn "检测到已有的 ${CONFIG_FILE}，且不是本脚本生成的配置。"
+    confirm "继续将备份并覆盖它，是否继续？" || die "已取消，未修改现有配置。"
+  fi
+  if [[ ${ROTATE} -eq 1 ]]; then
+    [[ ${have_state} -eq 1 ]] || die "尚未安装，无法轮换；请先运行 install。"
+    confirm "轮换将更换全部端口与凭据，旧链接/二维码立即失效，是否继续？" \
+      || die "已取消轮换。"
+  fi
+
+  # ---- 确定 host / name / sni ----
+  local host="${OPT_HOST}" name="${OPT_NAME}" sni="${OPT_SNI}"
+  if [[ -z "${host}" && ${have_state} -eq 1 ]]; then host="$(state_get host)"; fi
+  if [[ -z "${host}" ]]; then
+    host="$(detect_public_ipv4 || true)"
+    [[ -n "${host}" ]] || die "自动探测公网 IPv4 失败，请用 --host 指定域名或 IP。"
+    log "探测到公网 IPv4：${host}（如服务器在 NAT 后或有域名，请用 --host 覆盖）"
+  fi
+  validate_host "${host}"
+
+  if [[ -z "${name}" && ${have_state} -eq 1 ]]; then name="$(state_get name)"; fi
+  if [[ -z "${name}" ]]; then
+    name="$(hostname -s 2>/dev/null | tr -cd 'A-Za-z0-9._-' || true)"
+    [[ -n "${name}" ]] || name="sing-box"
+  fi
+
+  local old_sni=""
+  [[ ${have_state} -eq 1 ]] && old_sni="$(state_get sni)"
+  if [[ -z "${sni}" ]]; then
+    if [[ ${have_state} -eq 1 && ${ROTATE} -eq 0 ]]; then
+      sni="${old_sni}"
+    elif [[ ${ROTATE} -eq 1 && -n "${old_sni}" ]]; then
+      sni="${old_sni}"
+    else
+      sni="$(pick_sni)" || die "候选 REALITY 目标站点均未通过实测；请检查服务器出站网络，或用 --sni 指定并加 --skip-sni-check。"
+      log "已选择 REALITY 目标 / Hysteria2 SNI：${sni}"
+    fi
+  fi
+  validate_sni "${sni}"
+  if [[ ${OPT_SKIP_SNI_CHECK} -eq 0 && "${sni}" != "${old_sni}" ]]; then
+    check_sni_target "${sni}" \
+      || die "SNI ${sni} 未通过 TLS 1.3 / h2 实测，不适合做 REALITY 目标；换一个域名，或确认无误后加 --skip-sni-check。"
+  fi
+
+  # ---- 确定端口 ----
+  local reality_port="${OPT_REALITY_PORT}" hy2_port="${OPT_HY2_PORT}"
+  local old_reality_port="" old_hy2_port=""
+  if [[ ${have_state} -eq 1 ]]; then
+    old_reality_port="$(state_get reality_port)"
+    old_hy2_port="$(state_get hy2_port)"
+  fi
+  if [[ ${ROTATE} -eq 1 ]]; then
+    reality_port="$(random_free_port)"
+    hy2_port="$(random_free_port "${reality_port}")"
+  else
+    if [[ -z "${reality_port}" && -n "${old_reality_port}" ]]; then
+      reality_port="${old_reality_port}"
+    elif [[ -z "${reality_port}" ]]; then
+      reality_port="$(random_free_port)"
+    fi
+    if [[ -z "${hy2_port}" && -n "${old_hy2_port}" ]]; then
+      hy2_port="${old_hy2_port}"
+    elif [[ -z "${hy2_port}" ]]; then
+      hy2_port="$(random_free_port "${reality_port}")"
+    fi
+  fi
+  validate_port "${reality_port}" "VLESS"
+  validate_port "${hy2_port}" "Hysteria2"
+  [[ "${reality_port}" != "${hy2_port}" ]] || die "两个端口不能相同。"
+  # 新指定/新生成的端口需确认空闲；沿用旧端口时服务本身可能正占用它。
+  if [[ "${reality_port}" != "${old_reality_port}" ]] && port_in_use "${reality_port}"; then
+    die "端口 ${reality_port} 已被占用，请换一个。"
+  fi
+  if [[ "${hy2_port}" != "${old_hy2_port}" ]] && port_in_use "${hy2_port}"; then
+    die "端口 ${hy2_port} 已被占用，请换一个。"
+  fi
+  if (( reality_port < 1024 || hy2_port < 1024 )); then
+    warn "你指定了特权端口（<1024）；脚本会为服务授予 CAP_NET_BIND_SERVICE。"
+  fi
+
+  # ---- 确定凭据 ----
+  local uuid="" priv="" pub="" short_id="" hy2_pass="" obfs_pass=""
+  local clash_port="" clash_dns_port=""
+  if [[ ${have_state} -eq 1 && ${ROTATE} -eq 0 ]]; then
+    uuid="$(state_get uuid)"
+    priv="$(state_get reality_private_key)"
+    pub="$(state_get reality_public_key)"
+    short_id="$(state_get reality_short_id)"
+    hy2_pass="$(state_get hy2_password)"
+    obfs_pass="$(state_get hy2_obfs_password)"
+    clash_port="$(state_get clash_port)"
+    clash_dns_port="$(state_get clash_dns_port)"
+  fi
+  if [[ -z "${uuid}" ]]; then
+    uuid="$(sing-box generate uuid)"
+    local keypair
+    keypair="$(sing-box generate reality-keypair)"
+    priv="$(awk -F': ' '/PrivateKey/ {print $2}' <<<"${keypair}")"
+    pub="$(awk -F': ' '/PublicKey/ {print $2}' <<<"${keypair}")"
+    [[ -n "${priv}" && -n "${pub}" ]] || die "生成 REALITY 密钥对失败。"
+    short_id="$(openssl rand -hex 8)"
+    hy2_pass="$(random_token 32)"
+    obfs_pass="$(random_token 24)"
+    clash_port="$(random_free_port)"
+    clash_dns_port="$(random_free_port "${clash_port}")"
+  fi
+
+  local bandwidth="${OPT_BANDWIDTH}"
+  if [[ ${have_state} -eq 1 && ${ROTATE} -eq 0 && ${OPT_BANDWIDTH_SET} -eq 0 ]]; then
+    bandwidth="$(state_get bandwidth_mbps)"
+    [[ -n "${bandwidth}" ]] || bandwidth=0
+  fi
+  [[ "${bandwidth}" =~ ^[0-9]+$ ]] || die "--bandwidth 必须是整数 Mbps。"
+
+  local allow_smtp="false"
+  if [[ ${OPT_ALLOW_SMTP} -eq 1 ]]; then
+    allow_smtp="true"
+  elif [[ ${have_state} -eq 1 && ${ROTATE} -eq 0 ]]; then
+    [[ "$(state_get allow_smtp)" == "1" ]] && allow_smtp="true"
+  fi
+
+  local profile_url="${OPT_PROFILE_URL}"
+  if [[ -z "${profile_url}" && ${have_state} -eq 1 ]]; then
+    profile_url="$(state_get profile_url)"
+  fi
+  if [[ -n "${profile_url}" && "${profile_url}" != https://* ]]; then
+    die "--singbox-profile-url 必须是 https:// 地址（远程配置含凭据，禁止明文 HTTP）。"
+  fi
+
+  # ---- 准备候选文件（先校验，成功后才替换线上配置） ----
+  backup_existing
+  local work
+  work="$(mktemp -d)"
+  # shellcheck disable=SC2064
+  trap "rm -rf '${work}'" EXIT
+
+  local need_new_cert=0
+  if [[ ${ROTATE} -eq 1 || ! -f "${CERT_FILE}" || ! -f "${KEY_FILE}" || "${sni}" != "${old_sni}" ]]; then
+    need_new_cert=1
+    generate_cert "${sni}" "${work}/cert.pem" "${work}/key.pem"
+  else
+    cp -a "${CERT_FILE}" "${work}/cert.pem"
+    cp -a "${KEY_FILE}" "${work}/key.pem"
+  fi
+  local cert_sha
+  cert_sha="$(cert_fingerprint "${work}/cert.pem")"
+
+  run_python set "${work}/state.json" \
+    host "${host}" name "${name}" sni "${sni}" \
+    reality_port "${reality_port}" hy2_port "${hy2_port}" \
+    uuid "${uuid}" reality_private_key "${priv}" reality_public_key "${pub}" \
+    reality_short_id "${short_id}" hy2_password "${hy2_pass}" \
+    hy2_obfs_password "${obfs_pass}" cert_sha256 "${cert_sha}" \
+    bandwidth_mbps "${bandwidth}" allow_smtp "${allow_smtp}" \
+    clash_port "${clash_port}" clash_dns_port "${clash_dns_port}" \
+    profile_url "${profile_url}"
+
+  install -d -m 0700 "${work}/clients"
+  run_python render "${work}/state.json" "${work}/config.json" "${work}/clients" \
+    "${CERT_FILE}" "${KEY_FILE}" "${work}/cert.pem"
+
+  log "校验候选配置..."
+  # 校验时把证书路径指向候选证书，避免新旧证书不一致导致误判。
+  run_python render "${work}/state.json" "${work}/config-check.json" "${work}/clients" \
+    "${work}/cert.pem" "${work}/key.pem" "${work}/cert.pem"
+  sing-box check -c "${work}/config-check.json" \
+    || die "sing-box 配置校验失败，未替换现有配置。"
+  sing-box check -c "${work}/clients/sing-box-client.json" >/dev/null 2>&1 \
+    || warn "sing-box 客户端配置未通过本机版本校验（服务端配置不受影响）；请确认客户端为较新版本。"
+
+  # ---- 落盘并重启 ----
+  install -o root -g "${SERVICE_USER}" -m 0640 "${work}/config.json" "${CONFIG_FILE}"
+  if [[ ${need_new_cert} -eq 1 ]]; then
+    install -o root -g "${SERVICE_USER}" -m 0640 "${work}/cert.pem" "${CERT_FILE}"
+    install -o root -g "${SERVICE_USER}" -m 0640 "${work}/key.pem" "${KEY_FILE}"
+  else
+    chown "root:${SERVICE_USER}" "${CERT_FILE}" "${KEY_FILE}"
+    chmod 640 "${CERT_FILE}" "${KEY_FILE}"
+  fi
+  install -o root -g root -m 0600 "${work}/state.json" "${STATE_FILE}"
+
+  install -d -m 0700 "${CLIENT_DIR}"
+  cp -a "${work}/clients/." "${CLIENT_DIR}/"
+  chmod 700 "${CLIENT_DIR}"
+  chmod 600 "${CLIENT_DIR}"/* 2>/dev/null || true
+  generate_qr_pngs
+
+  # 时间同步对 REALITY/TLS 校验很重要。
+  if command -v timedatectl >/dev/null 2>&1; then
+    timedatectl set-ntp true >/dev/null 2>&1 || true
+    if [[ "$(timedatectl show -p NTPSynchronized --value 2>/dev/null || true)" != "yes" ]]; then
+      warn "系统时间尚未同步（NTP），REALITY/TLS 可能握手失败；请检查时间同步服务。"
+    fi
+  fi
+
+  apply_sysctl
+  write_service_override "${reality_port}" "${hy2_port}"
+  systemctl enable "${SERVICE_NAME}" >/dev/null 2>&1 || true
+  log "重启 sing-box 服务..."
+  if ! systemctl restart "${SERVICE_NAME}" \
+     || ! verify_listening "${reality_port}" "${hy2_port}"; then
+    warn "服务启动或端口监听验证失败，正在回滚到上一份配置..."
+    local latest_config latest_state latest_cert latest_key
+    latest_config="$(ls -t "${BACKUP_DIR}"/config-*.json 2>/dev/null | head -n 1 || true)"
+    latest_state="$(ls -t "${BACKUP_DIR}"/state-*.json 2>/dev/null | head -n 1 || true)"
+    latest_cert="$(ls -t "${BACKUP_DIR}"/cert-*.pem 2>/dev/null | head -n 1 || true)"
+    latest_key="$(ls -t "${BACKUP_DIR}"/key-*.pem 2>/dev/null | head -n 1 || true)"
+    if [[ -n "${latest_config}" ]]; then
+      install -o root -g "${SERVICE_USER}" -m 0640 "${latest_config}" "${CONFIG_FILE}"
+      [[ -n "${latest_cert}" ]] && install -o root -g "${SERVICE_USER}" -m 0640 "${latest_cert}" "${CERT_FILE}"
+      [[ -n "${latest_key}" ]] && install -o root -g "${SERVICE_USER}" -m 0640 "${latest_key}" "${KEY_FILE}"
+      [[ -n "${latest_state}" ]] && install -o root -g root -m 0600 "${latest_state}" "${STATE_FILE}"
+      systemctl restart "${SERVICE_NAME}" || true
+      die "新配置启动失败，已回滚。查看日志：journalctl -u ${SERVICE_NAME} -n 100 --no-pager"
+    fi
+    die "服务启动失败且无可回滚的旧配置。查看日志：journalctl -u ${SERVICE_NAME} -n 100 --no-pager"
+  fi
+
+  firewall_allow "${reality_port}" "${hy2_port}"
+  if [[ -n "${old_reality_port}" \
+     && "${old_reality_port}" != "${reality_port}" \
+     && "${old_reality_port}" != "${hy2_port}" \
+     && "${old_hy2_port}" != "${reality_port}" \
+     && "${old_hy2_port}" != "${hy2_port}" ]]; then
+    firewall_remove "${old_reality_port}" "${old_hy2_port}"
+  fi
+
+  rm -rf "${work}"
+  trap - EXIT
+  print_summary
+}
+
+# ---------------------------------------------------------------------------
+# 其他命令
+# ---------------------------------------------------------------------------
+require_installed() {
+  [[ -f "${STATE_FILE}" ]] || die "尚未通过本脚本安装，请先运行：sudo bash ${SCRIPT_NAME} install"
+  command -v python3 >/dev/null 2>&1 || die "缺少 python3。"
+}
+
+do_show() {
+  require_installed
+  print_summary
+}
+
+do_qr() {
+  require_installed
+  command -v qrencode >/dev/null 2>&1 || die "缺少 qrencode，请重新运行 install 或 apt install qrencode。"
+  local which="${1:-all}" links vless hy2 profile
+  links="$(run_python links "${STATE_FILE}")"
+  vless="$(sed -n '1p' <<<"${links}")"
+  hy2="$(sed -n '2p' <<<"${links}")"
+  profile="$(sed -n '3p' <<<"${links}")"
+  case "${which}" in
+    vless)
+      echo "VLESS REALITY（$(state_get reality_port)/TCP）"
+      qrencode -t ANSIUTF8 -m 2 "${vless}"
+      ;;
+    hy2|hysteria2)
+      echo "Hysteria2（$(state_get hy2_port)/UDP）"
+      qrencode -t ANSIUTF8 -m 2 "${hy2}"
+      ;;
+    profile)
+      [[ -n "${profile}" ]] || die "未设置 --singbox-profile-url，没有远程配置二维码；可用 qr vless / qr hy2 扫节点链接，或导入 ${CLIENT_DIR}/sing-box-client.json。"
+      echo "sing-box 远程配置导入"
+      qrencode -t ANSIUTF8 -m 2 "${profile}"
+      ;;
+    all)
+      echo "VLESS REALITY（$(state_get reality_port)/TCP）"
+      qrencode -t ANSIUTF8 -m 2 "${vless}"
+      echo
+      echo "Hysteria2（$(state_get hy2_port)/UDP）"
+      qrencode -t ANSIUTF8 -m 2 "${hy2}"
+      if [[ -n "${profile}" ]]; then
+        echo
+        echo "sing-box 远程配置导入"
+        qrencode -t ANSIUTF8 -m 2 "${profile}"
+      fi
+      ;;
+    *) die "qr 参数只能是 all、vless、hy2 或 profile。" ;;
+  esac
+}
+
+do_status() {
+  require_installed
+  systemctl --no-pager --full status "${SERVICE_NAME}" || true
+  echo
+  echo "监听端口:"
+  ss -lntup 2>/dev/null | grep -E ":($(state_get reality_port)|$(state_get hy2_port))\b" || true
+  echo
+  echo "VLESS REALITY: $(state_get reality_port)/TCP"
+  echo "Hysteria2    : $(state_get hy2_port)/UDP"
+  echo "客户端文件   : ${CLIENT_DIR}"
+}
+
+do_update() {
+  check_os
+  acquire_lock
+  apt_install_prereqs
+  install_singbox_package
+  if [[ -f "${STATE_FILE}" ]]; then
+    systemctl restart "${SERVICE_NAME}"
+    verify_listening "$(state_get reality_port)" "$(state_get hy2_port)" \
+      || die "更新后服务或端口验证失败，请查看：journalctl -u ${SERVICE_NAME} -n 100 --no-pager"
+    log "更新完成，服务已恢复监听。"
+  else
+    log "sing-box 程序包已更新（尚未生成节点配置）。"
+  fi
+}
+
+do_uninstall() {
+  check_os
+  acquire_lock
+  confirm "将停止服务并删除本脚本生成的配置、凭据和客户端文件，是否继续？" \
+    || die "已取消卸载。"
+  local reality_port="" hy2_port=""
+  if [[ -f "${STATE_FILE}" ]] && command -v python3 >/dev/null 2>&1; then
+    reality_port="$(state_get reality_port || true)"
+    hy2_port="$(state_get hy2_port || true)"
+  fi
+  systemctl disable --now "${SERVICE_NAME}" >/dev/null 2>&1 || true
+  firewall_remove "${reality_port}" "${hy2_port}"
+  rm -f "${CONFIG_FILE}" "${CERT_FILE}" "${KEY_FILE}" "${OVERRIDE_FILE}" "${SYSCTL_FILE}"
+  rm -rf "${STATE_DIR}" "${CLIENT_DIR}"
+  rmdir "${OVERRIDE_DIR}" 2>/dev/null || true
+  systemctl daemon-reload || true
+  if [[ ${OPT_PURGE_PACKAGE} -eq 1 ]]; then
+    export DEBIAN_FRONTEND=noninteractive
+    apt-get purge -y -qq sing-box >/dev/null || true
+    rm -f "${APT_SOURCE_FILE}" "${APT_KEY_FILE}"
+    log "已卸载 sing-box 程序包及官方仓库配置。"
+  fi
+  log "卸载完成。系统用户 ${SERVICE_USER} 与 /var/lib/sing-box 未删除，如需清理请手动处理。"
+}
+
+# ---------------------------------------------------------------------------
+# 参数解析与入口
+# ---------------------------------------------------------------------------
+main() {
+  local -a original_args=("$@")
+  local command="install"
+  if [[ $# -gt 0 && "$1" != -* ]]; then
+    command="$1"
+    shift
+  fi
+
+  local qr_target=""
+  while [[ $# -gt 0 ]]; do
+    case "$1" in
+      --host) OPT_HOST="${2:?--host 需要参数}"; shift 2 ;;
+      --name) OPT_NAME="${2:?--name 需要参数}"; shift 2 ;;
+      --sni) OPT_SNI="${2:?--sni 需要参数}"; shift 2 ;;
+      --reality-port) OPT_REALITY_PORT="${2:?--reality-port 需要参数}"; shift 2 ;;
+      --hy2-port) OPT_HY2_PORT="${2:?--hy2-port 需要参数}"; shift 2 ;;
+      --bandwidth) OPT_BANDWIDTH="${2:?--bandwidth 需要参数}"; OPT_BANDWIDTH_SET=1; shift 2 ;;
+      --singbox-profile-url) OPT_PROFILE_URL="${2:?--singbox-profile-url 需要参数}"; shift 2 ;;
+      --allow-smtp) OPT_ALLOW_SMTP=1; shift ;;
+      --skip-sni-check) OPT_SKIP_SNI_CHECK=1; shift ;;
+      --no-firewall) OPT_NO_FIREWALL=1; shift ;;
+      --no-sysctl) OPT_NO_SYSCTL=1; shift ;;
+      --allow-new-apt-key) OPT_ALLOW_NEW_APT_KEY=1; shift ;;
+      --purge-package) OPT_PURGE_PACKAGE=1; shift ;;
+      --yes|-y) OPT_YES=1; shift ;;
+      --help|-h) usage; exit 0 ;;
+      all|vless|hy2|hysteria2|profile)
+        [[ "${command}" == "qr" ]] || die "未知参数：$1"
+        qr_target="$1"; shift ;;
+      *) die "未知参数：$1（运行 ${SCRIPT_NAME} help 查看用法）" ;;
+    esac
+  done
+
+  case "${command}" in
+    help) usage ;;
+    install) require_root "${original_args[@]}"; do_install ;;
+    rotate) ROTATE=1; require_root "${original_args[@]}"; do_install ;;
+    show) require_root "${original_args[@]}"; do_show ;;
+    qr) require_root "${original_args[@]}"; do_qr "${qr_target:-all}" ;;
+    status) require_root "${original_args[@]}"; do_status ;;
+    update) require_root "${original_args[@]}"; do_update ;;
+    uninstall) require_root "${original_args[@]}"; do_uninstall ;;
+    *) die "未知命令：${command}（运行 ${SCRIPT_NAME} help 查看用法）" ;;
+  esac
+}
+
+main "$@"
