@@ -56,6 +56,9 @@ readonly PROFILE_GATEWAY_FILE="${STATE_DIR}/profile-gateway.py"
 readonly PROFILE_COPY_FILE="${STATE_DIR}/sing-box-client.json"
 readonly PROFILE_UNIT_FILE="/etc/systemd/system/sing-box-profile.service"
 readonly PROFILE_SERVICE_NAME="sing-box-profile"
+readonly SB_LIB_DIR="/usr/local/lib/sing-box-installer"
+readonly SB_SCRIPT_COPY="${SB_LIB_DIR}/install-sing-box.sh"
+readonly SB_COMMAND="/usr/local/bin/sb"
 readonly TUNNEL_DEFAULT_PORT=28080
 readonly PORT_MIN=20000
 readonly PORT_MAX=29999
@@ -133,6 +136,8 @@ install / rotate 选项:
   sudo bash ${SCRIPT_NAME} install --tunnel-host proxy.example.com
   sudo bash ${SCRIPT_NAME} qr
   sudo bash ${SCRIPT_NAME} rotate --yes
+
+安装完成后可直接用快捷命令：sb qr / sb show / sb status / sb rotate
 
 注意:
   - 云服务器安全组/防火墙仍需放行脚本输出的 TCP 与 UDP 端口。
@@ -1304,8 +1309,8 @@ print_summary() {
   echo "客户端文件目录：${CLIENT_DIR}（含凭据，权限已收紧）"
   echo "  links.txt / subscription-base64.txt / clash-verge.yaml / sing-box-client.json"
   echo
-  echo "sing-box 导入二维码：sudo bash ${SCRIPT_NAME} qr"
-  echo "轮换凭据：sudo bash ${SCRIPT_NAME} rotate"
+  echo "sing-box 导入二维码：sb qr"
+  echo "轮换凭据：sb rotate"
 }
 
 # 软件包自带的空配置（无入站）可以直接覆盖，不必打扰用户确认。
@@ -1648,7 +1653,25 @@ do_install() {
 
   rm -rf "${work}"
   trap - EXIT
+  install_sb_command || warn "快捷命令 sb 安装失败，仍可用完整脚本命令。"
   print_summary
+}
+
+# 安装快捷命令 sb：之后用 sb qr / sb show / sb status 等即可，
+# 不用再记脚本路径；非 root 时自动加 sudo。
+install_sb_command() {
+  install -d -m 0755 "${SB_LIB_DIR}"
+  if [[ "$(readlink -f "$0" 2>/dev/null)" != "${SB_SCRIPT_COPY}" && -r "$0" ]]; then
+    install -m 0755 "$0" "${SB_SCRIPT_COPY}"
+  fi
+  cat >"${SB_COMMAND}" <<EOF
+#!/bin/bash
+if [[ \$EUID -ne 0 ]]; then
+  exec sudo "${SB_SCRIPT_COPY}" "\$@"
+fi
+exec bash "${SB_SCRIPT_COPY}" "\$@"
+EOF
+  chmod 755 "${SB_COMMAND}"
 }
 
 # ---------------------------------------------------------------------------
