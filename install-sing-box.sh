@@ -83,7 +83,8 @@ usage() {
   help       显示本帮助
 
 install / rotate 选项:
-  --host <域名或IP>          客户端连接地址；不填则自动探测公网 IPv4
+  --host <域名或IP>          客户端连接地址；不填则自动探测公网 IPv4，
+                              纯 IPv6 服务器自动改用公网 IPv6
   --name <名称>              节点名前缀，默认取主机名
   --sni <域名>               REALITY 伪装目标 / Hysteria2 SNI；不填则自动挑选并实测
   --reality-port <端口>      指定 VLESS 端口；默认随机 ${PORT_MIN}-${PORT_MAX}
@@ -701,6 +702,18 @@ detect_public_ipv4() {
   return 1
 }
 
+detect_public_ipv6() {
+  local url ip
+  for url in https://api6.ipify.org https://icanhazip.com https://ifconfig.me/ip; do
+    ip="$(curl -6 -fsSL --max-time 8 "${url}" 2>/dev/null | tr -d '[:space:]' || true)"
+    if [[ "${ip}" == *":"* && "${ip}" =~ ^[0-9A-Fa-f:]+$ ]]; then
+      printf '%s\n' "${ip}"
+      return 0
+    fi
+  done
+  return 1
+}
+
 check_sni_target() {
   # REALITY 目标需支持 TLS 1.3 并协商 h2；实测通过才使用。
   local sni="$1" out
@@ -972,9 +985,18 @@ do_install() {
   if [[ -z "${host}" && ${have_state} -eq 1 ]]; then host="$(state_get host)"; fi
   if [[ -z "${host}" ]]; then
     host="$(detect_public_ipv4 || true)"
-    [[ -n "${host}" ]] || die "自动探测公网 IPv4 失败，请用 --host 指定域名或 IP。"
-    log "探测到公网 IPv4：${host}（如服务器在 NAT 后或有域名，请用 --host 覆盖）"
+    if [[ -n "${host}" ]]; then
+      log "探测到公网 IPv4：${host}（如服务器在 NAT 后或有域名，请用 --host 覆盖）"
+    else
+      # 纯 IPv6 服务器没有公网 IPv4，改探测 IPv6。
+      host="$(detect_public_ipv6 || true)"
+      [[ -n "${host}" ]] || die "自动探测公网 IP 失败，请用 --host 指定域名或 IP。"
+      log "未探测到公网 IPv4，改用公网 IPv6：${host}（客户端网络需支持 IPv6）"
+    fi
   fi
+  # 允许 --host 带方括号的 IPv6 写法，统一去掉方括号存储。
+  host="${host#[}"
+  host="${host%]}"
   validate_host "${host}"
 
   if [[ -z "${name}" && ${have_state} -eq 1 ]]; then name="$(state_get name)"; fi
