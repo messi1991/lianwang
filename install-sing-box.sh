@@ -13,6 +13,8 @@
 #   sing-box-client.json       sing-box 官方客户端本地配置
 #
 # 二维码不生成图片文件，用 qr 命令在终端以黑白块直接显示。
+# 可选 Cloudflare Tunnel 备用节点（VLESS + WebSocket）：直连 IP 被封时切换，
+# 客户端只看到 Cloudflare 域名，不暴露服务器 IP。
 #
 # 安全要点：
 #   - 只使用 SagerNet 官方 APT 仓库，并校验仓库签名公钥指纹
@@ -42,6 +44,14 @@ readonly SYSCTL_FILE="/etc/sysctl.d/99-sing-box-proxy.conf"
 readonly APT_KEY_FILE="/etc/apt/keyrings/sagernet.asc"
 readonly APT_SOURCE_FILE="/etc/apt/sources.list.d/sagernet.sources"
 readonly APT_KEY_FINGERPRINT="2C317FBD5D886B4E89BAE8DA6D9152172A2B2F0C"
+readonly CF_APT_KEY_FILE="/usr/share/keyrings/cloudflare-main.gpg"
+readonly CF_APT_SOURCE_FILE="/etc/apt/sources.list.d/cloudflared.list"
+readonly CF_APT_KEY_FINGERPRINT="CC94B39C77AE7342A68B89628A682D308D4E5E73"
+readonly TUNNEL_TOKEN_FILE="${STATE_DIR}/cf-tunnel-token"
+readonly TUNNEL_ENV_FILE="${STATE_DIR}/cloudflared.env"
+readonly TUNNEL_UNIT_FILE="/etc/systemd/system/sing-box-cloudflared.service"
+readonly TUNNEL_SERVICE_NAME="sing-box-cloudflared"
+readonly TUNNEL_DEFAULT_PORT=28080
 readonly PORT_MIN=20000
 readonly PORT_MAX=29999
 
@@ -54,6 +64,10 @@ OPT_HY2_PORT=""
 OPT_BANDWIDTH="0"
 OPT_BANDWIDTH_SET=0
 OPT_PROFILE_URL=""
+OPT_TUNNEL_HOST=""
+OPT_TUNNEL_PORT=""
+OPT_TUNNEL_TOKEN_FILE=""
+OPT_NO_TUNNEL=0
 OPT_YES=0
 OPT_SKIP_SNI_CHECK=0
 OPT_NO_FIREWALL=0
@@ -75,7 +89,7 @@ usage() {
 命令:
   install    安装/更新并配置 sing-box（默认命令，重复运行保留原凭据）
   show       显示节点链接和客户端文件位置
-  qr         在终端显示二维码: qr [all|vless|hy2|profile]
+  qr         在终端显示二维码: qr [all|vless|hy2|tunnel|profile]
   status     查看服务状态和监听端口
   update     只更新 sing-box 程序包并重启服务
   rotate     轮换全部端口、凭据和 Hysteria2 证书（旧链接立即失效）
@@ -90,6 +104,14 @@ install / rotate 选项:
   --reality-port <端口>      指定 VLESS 端口；默认随机 ${PORT_MIN}-${PORT_MAX}
   --hy2-port <端口>          指定 Hysteria2 端口；默认随机 ${PORT_MIN}-${PORT_MAX}
   --bandwidth <Mbps>         Hysteria2 Brutal 带宽目标；默认 0 = 使用 BBR（更稳、更公平）
+  --tunnel-host <域名>       启用 Cloudflare Tunnel 备用节点（VLESS + WebSocket），
+                              填你在 Cloudflare 隧道里绑定的公开主机名；
+                              隧道服务地址需指向 http://localhost:28080
+  --tunnel-port <端口>       Tunnel 本地转发端口，默认 28080（只监听 127.0.0.1）
+  --tunnel-token-file <路径> 从文件读取 Cloudflare Tunnel token；
+                              不填则依次用环境变量 CF_TUNNEL_TOKEN、已保存的
+                              token，或在终端隐藏输入
+  --no-tunnel                停用并移除 Tunnel 备用节点
   --singbox-profile-url <URL> 你已托管的 sing-box JSON 的 HTTPS 地址，
                               脚本会额外生成 sing-box:// 远程配置导入二维码
   --allow-smtp               允许经代理发送 SMTP（默认拒绝 25/465/587 出站）
@@ -103,6 +125,7 @@ install / rotate 选项:
   sudo bash ${SCRIPT_NAME} install
   sudo bash ${SCRIPT_NAME} install --host proxy.example.com --name Tokyo
   sudo bash ${SCRIPT_NAME} install --host 203.0.113.10 --bandwidth 100
+  sudo bash ${SCRIPT_NAME} install --tunnel-host proxy.example.com
   sudo bash ${SCRIPT_NAME} qr vless
   sudo bash ${SCRIPT_NAME} rotate --yes
 
@@ -284,7 +307,21 @@ def build_links(s):
     hy2 = "hysteria2://%s@%s:%d/?%s#%s" % (
         quote(s["hy2_password"], safe=""), host, s["hy2_port"],
         urlencode(hy2_params), quote(name + "-Hysteria2", safe=""))
-    return vless, hy2
+    tunnel = None
+    if s.get("tunnel_host"):
+        tunnel_q = urlencode({
+            "encryption": "none",
+            "security": "tls",
+            "sni": s["tunnel_host"],
+            "fp": "chrome",
+            "type": "ws",
+            "host": s["tunnel_host"],
+            "path": s["tunnel_path"],
+        })
+        tunnel = "vless://%s@%s:443?%s#%s" % (
+            s["tunnel_uuid"], s["tunnel_host"], tunnel_q,
+            quote(name + "-Tunnel", safe=""))
+    return vless, hy2, tunnel
 
 def server_config(s, cert_path, key_path):
     hy2 = {
@@ -318,9 +355,7 @@ def server_config(s, cert_path, key_path):
     if not s.get("allow_smtp"):
         rules.append({"port": [25, 465, 587], "action": "reject"})
 
-    return {
-        "log": {"level": "info", "timestamp": True},
-        "inbounds": [
+    inbounds = [
             {
                 "type": "vless",
                 "tag": "vless-reality-in",
@@ -347,7 +382,25 @@ def server_config(s, cert_path, key_path):
                 },
             },
             hy2,
-        ],
+        ]
+    if s.get("tunnel_host"):
+        # Tunnel 备用入站只监听本机，cloudflared 从本机转发进来，
+        # 不对外开放端口，客户端只看到 Cloudflare 域名。
+        inbounds.append({
+            "type": "vless",
+            "tag": "vless-tunnel-in",
+            "listen": "127.0.0.1",
+            "listen_port": s["tunnel_port"],
+            "users": [{"name": s["name"], "uuid": s["tunnel_uuid"]}],
+            "transport": {
+                "type": "ws",
+                "path": s["tunnel_path"],
+                "headers": {"Host": s["tunnel_host"]},
+            },
+        })
+    return {
+        "log": {"level": "info", "timestamp": True},
+        "inbounds": inbounds,
         "route": {"rules": rules},
     }
 
@@ -388,10 +441,35 @@ def client_outbounds(s, cert_pem):
     if s.get("bandwidth_mbps"):
         hy2["up_mbps"] = s["bandwidth_mbps"]
         hy2["down_mbps"] = s["bandwidth_mbps"]
-    return vless, hy2
+    tunnel = None
+    if s.get("tunnel_host"):
+        tunnel = {
+            "type": "vless",
+            "tag": "vless-tunnel",
+            "server": s["tunnel_host"],
+            "server_port": 443,
+            "uuid": s["tunnel_uuid"],
+            "tls": {
+                "enabled": True,
+                "server_name": s["tunnel_host"],
+                "utls": {"enabled": True, "fingerprint": "chrome"},
+            },
+            "transport": {
+                "type": "ws",
+                "path": s["tunnel_path"],
+                "headers": {"Host": s["tunnel_host"]},
+            },
+        }
+    return vless, hy2, tunnel
 
 def singbox_client_config(s, cert_pem):
-    vless, hy2 = client_outbounds(s, cert_pem)
+    vless, hy2, tunnel = client_outbounds(s, cert_pem)
+    selector = ["auto", "vless-reality", "hysteria2"]
+    extra = []
+    if tunnel:
+        selector.append("vless-tunnel")
+        extra.append(tunnel)
+    selector.append("direct")
     return {
         "log": {"level": "info", "timestamp": True},
         "dns": {
@@ -412,7 +490,7 @@ def singbox_client_config(s, cert_pem):
             {
                 "type": "selector",
                 "tag": "proxy",
-                "outbounds": ["auto", "vless-reality", "hysteria2", "direct"],
+                "outbounds": selector,
                 "default": "auto",
             },
             {
@@ -425,6 +503,7 @@ def singbox_client_config(s, cert_pem):
             },
             vless,
             hy2,
+        ] + extra + [
             {"type": "direct", "tag": "direct"},
         ],
         "route": {
@@ -508,6 +587,24 @@ def clash_yaml(s):
     if s.get("bandwidth_mbps"):
         lines.append("    up: \"%d Mbps\"" % s["bandwidth_mbps"])
         lines.append("    down: \"%d Mbps\"" % s["bandwidth_mbps"])
+    tunnel_name = name + "-Tunnel"
+    if s.get("tunnel_host"):
+        lines += [
+            "  - name: " + yaml_quote(tunnel_name),
+            "    type: vless",
+            "    server: " + yaml_quote(s["tunnel_host"]),
+            "    port: 443",
+            "    uuid: " + yaml_quote(s["tunnel_uuid"]),
+            "    network: ws",
+            "    udp: true",
+            "    tls: true",
+            "    servername: " + yaml_quote(s["tunnel_host"]),
+            "    client-fingerprint: chrome",
+            "    ws-opts:",
+            "      path: " + yaml_quote(s["tunnel_path"]),
+            "      headers:",
+            "        Host: " + yaml_quote(s["tunnel_host"]),
+        ]
     lines += [
         "proxy-groups:",
         "  - name: Proxy",
@@ -516,6 +613,10 @@ def clash_yaml(s):
         "      - Auto",
         "      - " + yaml_quote(vless_name),
         "      - " + yaml_quote(hy2_name),
+    ]
+    if s.get("tunnel_host"):
+        lines.append("      - " + yaml_quote(tunnel_name))
+    lines += [
         "      - DIRECT",
         "  - name: Auto",
         "    type: url-test",
@@ -539,16 +640,23 @@ def clash_yaml(s):
     return "\n".join(lines)
 
 def client_readme(s):
+    tunnel_note = ""
+    if s.get("tunnel_host"):
+        tunnel_note = """
+Cloudflare Tunnel 备用节点:
+  links.txt 第三行是 Tunnel 节点（VLESS + WebSocket），客户端只看到
+  Cloudflare 域名，不暴露服务器 IP。直连 IP 被封时手动切换到它。
+"""
     return """客户端导入说明（这些文件含凭据，不要公开分享）
 ================================================
 
 v2rayN:
-  复制 links.txt 的两行，在 v2rayN 中选择“从剪贴板导入”。
+  复制 links.txt 的全部行，在 v2rayN 中选择“从剪贴板导入”。
   也可以导入 subscription-base64.txt 的内容作为订阅内容。
 
 Clash Verge:
   方法一（推荐）: 订阅/配置页面新建 Local 本地配置，选择 clash-verge.yaml。
-  方法二: 新建 Local 本地配置后用“编辑节点”粘贴 links.txt 的两行，
+  方法二: 新建 Local 本地配置后用“编辑节点”粘贴 links.txt 的全部行，
           保存后检查 Hysteria2 节点的 fingerprint 是否被完整保留；
           若被丢弃，请改用 clash-verge.yaml。
 
@@ -558,10 +666,12 @@ sing-box 官方客户端:
   （支持分享链接扫码的客户端）。官方客户端的远程配置二维码需要一个
   HTTPS 托管地址，可在安装时用 --singbox-profile-url 指定后生成。
 
+{tn}
 端口（请在云安全组放行）:
   VLESS REALITY : {rp}/TCP
   Hysteria2     : {hp}/UDP
-""".format(rp=s["reality_port"], hp=s["hy2_port"])
+  Tunnel 备用   : 无需放行任何端口（cloudflared 主动外连）
+""".format(rp=s["reality_port"], hp=s["hy2_port"], tn=tunnel_note)
 
 def cmd_render(args):
     # render <state> <server_config_out> <client_dir> <cert_path> <key_path> <cert_pem_file>
@@ -573,11 +683,11 @@ def cmd_render(args):
                  json.dumps(server_config(s, cert_path, key_path),
                             ensure_ascii=False, indent=2) + "\n", 0o640)
     os.makedirs(client_dir, exist_ok=True)
-    vless, hy2 = build_links(s)
+    links = [x for x in build_links(s) if x]
     atomic_write(os.path.join(client_dir, "links.txt"),
-                 vless + "\n" + hy2 + "\n")
+                 "\n".join(links) + "\n")
     atomic_write(os.path.join(client_dir, "subscription-base64.txt"),
-                 base64.b64encode((vless + "\n" + hy2 + "\n").encode()).decode() + "\n")
+                 base64.b64encode(("\n".join(links) + "\n").encode()).decode() + "\n")
     atomic_write(os.path.join(client_dir, "clash-verge.yaml"), clash_yaml(s))
     atomic_write(os.path.join(client_dir, "sing-box-client.json"),
                  json.dumps(singbox_client_config(s, cert_pem),
@@ -591,9 +701,9 @@ def cmd_render(args):
 
 def cmd_links(args):
     s = load_state(args[0])
-    vless, hy2 = build_links(s)
-    print(vless)
-    print(hy2)
+    for link in build_links(s):
+        if link:
+            print(link)
     if s.get("profile_url"):
         print("sing-box://import-remote-profile?url=%s#%s" % (
             quote(s["profile_url"], safe=""), quote(s["name"], safe="")))
@@ -685,6 +795,113 @@ EOF
   apt-get install -y -qq sing-box >/dev/null
   command -v sing-box >/dev/null 2>&1 || die "sing-box 安装后仍未找到可执行文件。"
   log "sing-box 版本：$(sing-box version | head -n 1)"
+}
+
+install_cloudflared_package() {
+  export DEBIAN_FRONTEND=noninteractive
+  install -d -m 0755 /usr/share/keyrings
+  local tmp_key
+  tmp_key="$(mktemp)"
+  log "下载并校验 Cloudflare 官方仓库签名公钥..."
+  curl -fsSL --retry 3 --connect-timeout 10 \
+    https://pkg.cloudflare.com/cloudflare-main.gpg -o "${tmp_key}"
+  local fingerprint
+  fingerprint="$(gpg --batch --show-keys --with-colons "${tmp_key}" 2>/dev/null \
+    | awk -F: '$1 == "fpr" { print $10; exit }')"
+  if [[ "${fingerprint}" != "${CF_APT_KEY_FINGERPRINT}" ]]; then
+    if [[ ${OPT_ALLOW_NEW_APT_KEY} -eq 1 ]]; then
+      warn "Cloudflare 仓库公钥指纹为 ${fingerprint:-未知}，与脚本内置值不同；已按 --allow-new-apt-key 继续。"
+    else
+      rm -f "${tmp_key}"
+      die "Cloudflare 仓库公钥指纹不匹配（得到 ${fingerprint:-未知}）。请先通过官方渠道核实，再加 --allow-new-apt-key 重试。"
+    fi
+  fi
+  install -m 0644 "${tmp_key}" "${CF_APT_KEY_FILE}"
+  rm -f "${tmp_key}"
+  printf 'deb [signed-by=%s] https://pkg.cloudflare.com/cloudflared any main\n' \
+    "${CF_APT_KEY_FILE}" >"${CF_APT_SOURCE_FILE}"
+  log "安装/更新 cloudflared（Cloudflare 官方仓库）..."
+  apt-get update -qq
+  apt-get install -y -qq cloudflared >/dev/null
+  command -v cloudflared >/dev/null 2>&1 || die "cloudflared 安装后仍未找到可执行文件。"
+  log "cloudflared 版本：$(cloudflared --version 2>/dev/null | head -n 1)"
+}
+
+# 写入 cloudflared 的 systemd 服务。token 只放在 600 权限的环境文件里，
+# 不出现在命令行和 unit 文件中。
+write_cloudflared_service() {
+  local token="$1"
+  install -d -m 0700 "${STATE_DIR}"
+  printf '%s\n' "${token}" >"${TUNNEL_TOKEN_FILE}"
+  chmod 600 "${TUNNEL_TOKEN_FILE}"
+  printf 'TUNNEL_TOKEN=%s\n' "${token}" >"${TUNNEL_ENV_FILE}"
+  chmod 600 "${TUNNEL_ENV_FILE}"
+  cat >"${TUNNEL_UNIT_FILE}" <<EOF
+[Unit]
+Description=Cloudflare Tunnel for sing-box backup node
+After=network-online.target ${SERVICE_NAME}.service
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=${SERVICE_USER}
+EnvironmentFile=${TUNNEL_ENV_FILE}
+ExecStart=/usr/bin/cloudflared tunnel --no-autoupdate run
+Restart=on-failure
+RestartSec=5s
+NoNewPrivileges=true
+PrivateTmp=true
+PrivateDevices=true
+ProtectSystem=strict
+ProtectHome=true
+ProtectKernelTunables=true
+ProtectKernelModules=true
+ProtectControlGroups=true
+CapabilityBoundingSet=
+AmbientCapabilities=
+RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX
+MemoryDenyWriteExecute=true
+LockPersonality=true
+RestrictRealtime=true
+RestrictSUIDSGID=true
+
+[Install]
+WantedBy=multi-user.target
+EOF
+  chmod 644 "${TUNNEL_UNIT_FILE}"
+  systemctl daemon-reload
+  systemctl enable "${TUNNEL_SERVICE_NAME}" >/dev/null 2>&1 || true
+  systemctl restart "${TUNNEL_SERVICE_NAME}"
+}
+
+remove_cloudflared_service() {
+  systemctl disable --now "${TUNNEL_SERVICE_NAME}" >/dev/null 2>&1 || true
+  rm -f "${TUNNEL_UNIT_FILE}" "${TUNNEL_ENV_FILE}" "${TUNNEL_TOKEN_FILE}"
+  systemctl daemon-reload >/dev/null 2>&1 || true
+}
+
+# 验证 Tunnel 备用节点：cloudflared 在运行，且经 Cloudflare 域名能完成
+# WebSocket 升级（101）。失败只警告，不影响直连节点。
+verify_tunnel() {
+  local tunnel_host="$1" tunnel_path="$2" i code
+  if ! systemctl is-active --quiet "${TUNNEL_SERVICE_NAME}"; then
+    warn "cloudflared 未在运行，Tunnel 备用节点不可用。查看日志：journalctl -u ${TUNNEL_SERVICE_NAME} -n 50 --no-pager"
+    return 1
+  fi
+  for i in 1 2 3 4 5 6 7 8 9 10; do
+    code="$(curl -s -o /dev/null -w '%{http_code}' --max-time 10 \
+      -H 'Connection: Upgrade' -H 'Upgrade: websocket' \
+      -H 'Sec-WebSocket-Version: 13' \
+      -H 'Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==' \
+      "https://${tunnel_host}${tunnel_path}" 2>/dev/null || true)"
+    if [[ "${code}" == "101" ]]; then
+      log "Tunnel 备用节点验证通过：https://${tunnel_host} 已连通到本机入站。"
+      return 0
+    fi
+    sleep 3
+  done
+  warn "Tunnel 备用节点暂未验证通过（最后 HTTP 状态 ${code:-无响应}）。请确认 Cloudflare 隧道后台的公开主机名 ${tunnel_host} 指向 http://localhost:$(state_get tunnel_port)，且 token 正确；直连节点不受影响。"
+  return 1
 }
 
 # ---------------------------------------------------------------------------
@@ -928,11 +1145,15 @@ print_summary() {
   echo "=================================================================="
   echo
   echo "节点链接（v2rayN 从剪贴板导入；Clash Verge 本地配置编辑节点粘贴）:"
-  echo "${links}" | sed -n '1,2p'
-  if [[ -n "$(sed -n '3p' <<<"${links}")" ]]; then
+  grep -v '^sing-box://' <<<"${links}" || true
+  if grep -q '^sing-box://' <<<"${links}"; then
     echo
     echo "sing-box 远程配置导入链接:"
-    echo "${links}" | sed -n '3p'
+    grep '^sing-box://' <<<"${links}"
+  fi
+  if [[ -n "$(state_get tunnel_host)" ]]; then
+    echo
+    echo "Tunnel 备用节点：$(state_get tunnel_host)（直连 IP 被封时手动切换）"
   fi
   echo
   echo "客户端文件目录：${CLIENT_DIR}（含凭据，权限已收紧）"
@@ -1108,6 +1329,50 @@ do_install() {
     die "--singbox-profile-url 必须是 https:// 地址（远程配置含凭据，禁止明文 HTTP）。"
   fi
 
+  # ---- Cloudflare Tunnel 备用节点 ----
+  local tunnel_host="${OPT_TUNNEL_HOST}" tunnel_port="${OPT_TUNNEL_PORT}"
+  local tunnel_uuid="" tunnel_path="" tunnel_token=""
+  if [[ ${OPT_NO_TUNNEL} -eq 1 ]]; then
+    tunnel_host=""
+  elif [[ -z "${tunnel_host}" && ${have_state} -eq 1 ]]; then
+    tunnel_host="$(state_get tunnel_host)"
+  fi
+  if [[ -n "${tunnel_host}" ]]; then
+    validate_sni "${tunnel_host}"
+    if [[ -z "${tunnel_port}" && ${have_state} -eq 1 ]]; then
+      tunnel_port="$(state_get tunnel_port)"
+    fi
+    [[ -n "${tunnel_port}" ]] || tunnel_port="${TUNNEL_DEFAULT_PORT}"
+    validate_port "${tunnel_port}" "Tunnel 本地"
+    [[ "${tunnel_port}" != "${reality_port}" && "${tunnel_port}" != "${hy2_port}" ]] \
+      || die "Tunnel 本地端口不能与直连端口相同。"
+    if [[ ${have_state} -eq 1 && ${ROTATE} -eq 0 ]]; then
+      tunnel_uuid="$(state_get tunnel_uuid)"
+      tunnel_path="$(state_get tunnel_path)"
+    fi
+    [[ -n "${tunnel_uuid}" ]] || tunnel_uuid="$(sing-box generate uuid)"
+    [[ -n "${tunnel_path}" ]] || tunnel_path="/ws-$(openssl rand -hex 8)"
+    # token 来源：--tunnel-token-file > 环境变量 > 已保存 > 终端隐藏输入
+    if [[ -n "${OPT_TUNNEL_TOKEN_FILE}" ]]; then
+      [[ -r "${OPT_TUNNEL_TOKEN_FILE}" ]] \
+        || die "无法读取 --tunnel-token-file 指定的文件：${OPT_TUNNEL_TOKEN_FILE}"
+      tunnel_token="$(tr -d '[:space:]' <"${OPT_TUNNEL_TOKEN_FILE}")"
+    elif [[ -n "${CF_TUNNEL_TOKEN:-}" ]]; then
+      tunnel_token="${CF_TUNNEL_TOKEN}"
+    elif [[ -r "${TUNNEL_TOKEN_FILE}" ]]; then
+      tunnel_token="$(tr -d '[:space:]' <"${TUNNEL_TOKEN_FILE}")"
+    elif [[ -t 0 ]]; then
+      printf '请输入 Cloudflare Tunnel token（输入不回显）: ' >&2
+      read -r -s tunnel_token
+      printf '\n' >&2
+    fi
+    [[ ${#tunnel_token} -ge 20 && "${tunnel_token}" != *" "* ]] \
+      || die "未取得有效的 Cloudflare Tunnel token。请在 Cloudflare 后台 Zero Trust → Networks → Tunnels 创建隧道后，用 --tunnel-token-file、环境变量 CF_TUNNEL_TOKEN 或交互输入提供 token。"
+    install_cloudflared_package
+  else
+    tunnel_port="${TUNNEL_DEFAULT_PORT}"
+  fi
+
   # ---- 准备候选文件（先校验，成功后才替换线上配置） ----
   backup_existing
   local work
@@ -1134,7 +1399,9 @@ do_install() {
     hy2_obfs_password "${obfs_pass}" cert_sha256 "${cert_sha}" \
     bandwidth_mbps "${bandwidth}" allow_smtp "${allow_smtp}" \
     clash_port "${clash_port}" clash_dns_port "${clash_dns_port}" \
-    profile_url "${profile_url}"
+    profile_url "${profile_url}" \
+    tunnel_host "${tunnel_host}" tunnel_port "${tunnel_port}" \
+    tunnel_uuid "${tunnel_uuid}" tunnel_path "${tunnel_path}"
 
   install -d -m 0700 "${work}/clients"
   run_python render "${work}/state.json" "${work}/config.json" "${work}/clients" \
@@ -1207,6 +1474,18 @@ do_install() {
     firewall_remove "${old_reality_port}" "${old_hy2_port}"
   fi
 
+  if [[ -n "${tunnel_host}" ]]; then
+    log "启动 cloudflared（Tunnel 备用节点 ${tunnel_host} -> 127.0.0.1:${tunnel_port}）..."
+    if write_cloudflared_service "${tunnel_token}"; then
+      verify_tunnel "${tunnel_host}" "${tunnel_path}" || true
+    else
+      warn "cloudflared 启动失败，Tunnel 备用节点不可用；直连节点不受影响。查看日志：journalctl -u ${TUNNEL_SERVICE_NAME} -n 50 --no-pager"
+    fi
+  elif [[ ${OPT_NO_TUNNEL} -eq 1 ]]; then
+    remove_cloudflared_service
+    log "已停用并移除 Tunnel 备用节点。"
+  fi
+
   rm -rf "${work}"
   trap - EXIT
   print_summary
@@ -1228,11 +1507,12 @@ do_show() {
 do_qr() {
   require_installed
   command -v qrencode >/dev/null 2>&1 || die "缺少 qrencode，请重新运行 install 或 apt install qrencode。"
-  local which="${1:-all}" links vless hy2 profile
+  local which="${1:-all}" links vless hy2 tunnel profile
   links="$(run_python links "${STATE_FILE}")"
-  vless="$(sed -n '1p' <<<"${links}")"
-  hy2="$(sed -n '2p' <<<"${links}")"
-  profile="$(sed -n '3p' <<<"${links}")"
+  vless="$(grep -m1 'security=reality' <<<"${links}" || true)"
+  hy2="$(grep -m1 '^hysteria2://' <<<"${links}" || true)"
+  tunnel="$(grep -m1 'type=ws' <<<"${links}" || true)"
+  profile="$(grep -m1 '^sing-box://' <<<"${links}" || true)"
   case "${which}" in
     vless)
       echo "VLESS REALITY（$(state_get reality_port)/TCP）"
@@ -1241,6 +1521,11 @@ do_qr() {
     hy2|hysteria2)
       echo "Hysteria2（$(state_get hy2_port)/UDP）"
       qrencode -t ANSIUTF8 -m 2 "${hy2}"
+      ;;
+    tunnel)
+      [[ -n "${tunnel}" ]] || die "未启用 Tunnel 备用节点；安装时加 --tunnel-host <域名> 启用。"
+      echo "Cloudflare Tunnel 备用（$(state_get tunnel_host)）"
+      qrencode -t ANSIUTF8 -m 2 "${tunnel}"
       ;;
     profile)
       [[ -n "${profile}" ]] || die "未设置 --singbox-profile-url，没有远程配置二维码；可用 qr vless / qr hy2 扫节点链接，或导入 ${CLIENT_DIR}/sing-box-client.json。"
@@ -1253,13 +1538,18 @@ do_qr() {
       echo
       echo "Hysteria2（$(state_get hy2_port)/UDP）"
       qrencode -t ANSIUTF8 -m 2 "${hy2}"
+      if [[ -n "${tunnel}" ]]; then
+        echo
+        echo "Cloudflare Tunnel 备用（$(state_get tunnel_host)）"
+        qrencode -t ANSIUTF8 -m 2 "${tunnel}"
+      fi
       if [[ -n "${profile}" ]]; then
         echo
         echo "sing-box 远程配置导入"
         qrencode -t ANSIUTF8 -m 2 "${profile}"
       fi
       ;;
-    *) die "qr 参数只能是 all、vless、hy2 或 profile。" ;;
+    *) die "qr 参数只能是 all、vless、hy2、tunnel 或 profile。" ;;
   esac
 }
 
@@ -1272,6 +1562,9 @@ do_status() {
   echo
   echo "VLESS REALITY: $(state_get reality_port)/TCP"
   echo "Hysteria2    : $(state_get hy2_port)/UDP"
+  if [[ -n "$(state_get tunnel_host)" ]]; then
+    echo "Tunnel 备用  : $(state_get tunnel_host) -> 127.0.0.1:$(state_get tunnel_port)（cloudflared: $(systemctl is-active "${TUNNEL_SERVICE_NAME}" 2>/dev/null || echo unknown)）"
+  fi
   echo "客户端文件   : ${CLIENT_DIR}"
 }
 
@@ -1280,6 +1573,10 @@ do_update() {
   acquire_lock
   apt_install_prereqs
   install_singbox_package
+  if [[ -f "${STATE_FILE}" && -n "$(state_get tunnel_host)" ]]; then
+    install_cloudflared_package
+    systemctl restart "${TUNNEL_SERVICE_NAME}" || true
+  fi
   if [[ -f "${STATE_FILE}" ]]; then
     systemctl restart "${SERVICE_NAME}"
     verify_listening "$(state_get reality_port)" "$(state_get hy2_port)" \
@@ -1301,6 +1598,7 @@ do_uninstall() {
     hy2_port="$(state_get hy2_port || true)"
   fi
   systemctl disable --now "${SERVICE_NAME}" >/dev/null 2>&1 || true
+  remove_cloudflared_service
   firewall_remove "${reality_port}" "${hy2_port}"
   rm -f "${CONFIG_FILE}" "${CERT_FILE}" "${KEY_FILE}" "${OVERRIDE_FILE}" "${SYSCTL_FILE}"
   rm -rf "${STATE_DIR}" "${CLIENT_DIR}"
@@ -1308,9 +1606,9 @@ do_uninstall() {
   systemctl daemon-reload || true
   if [[ ${OPT_PURGE_PACKAGE} -eq 1 ]]; then
     export DEBIAN_FRONTEND=noninteractive
-    apt-get purge -y -qq sing-box >/dev/null || true
-    rm -f "${APT_SOURCE_FILE}" "${APT_KEY_FILE}"
-    log "已卸载 sing-box 程序包及官方仓库配置。"
+    apt-get purge -y -qq sing-box cloudflared >/dev/null || true
+    rm -f "${APT_SOURCE_FILE}" "${APT_KEY_FILE}" "${CF_APT_SOURCE_FILE}" "${CF_APT_KEY_FILE}"
+    log "已卸载 sing-box、cloudflared 程序包及官方仓库配置。"
   fi
   log "卸载完成。系统用户 ${SERVICE_USER} 与 /var/lib/sing-box 未删除，如需清理请手动处理。"
 }
@@ -1336,6 +1634,10 @@ main() {
       --hy2-port) OPT_HY2_PORT="${2:?--hy2-port 需要参数}"; shift 2 ;;
       --bandwidth) OPT_BANDWIDTH="${2:?--bandwidth 需要参数}"; OPT_BANDWIDTH_SET=1; shift 2 ;;
       --singbox-profile-url) OPT_PROFILE_URL="${2:?--singbox-profile-url 需要参数}"; shift 2 ;;
+      --tunnel-host) OPT_TUNNEL_HOST="${2:?--tunnel-host 需要参数}"; shift 2 ;;
+      --tunnel-port) OPT_TUNNEL_PORT="${2:?--tunnel-port 需要参数}"; shift 2 ;;
+      --tunnel-token-file) OPT_TUNNEL_TOKEN_FILE="${2:?--tunnel-token-file 需要参数}"; shift 2 ;;
+      --no-tunnel) OPT_NO_TUNNEL=1; shift ;;
       --allow-smtp) OPT_ALLOW_SMTP=1; shift ;;
       --skip-sni-check) OPT_SKIP_SNI_CHECK=1; shift ;;
       --no-firewall) OPT_NO_FIREWALL=1; shift ;;
@@ -1344,7 +1646,7 @@ main() {
       --purge-package) OPT_PURGE_PACKAGE=1; shift ;;
       --yes|-y) OPT_YES=1; shift ;;
       --help|-h) usage; exit 0 ;;
-      all|vless|hy2|hysteria2|profile)
+      all|vless|hy2|hysteria2|tunnel|profile)
         [[ "${command}" == "qr" ]] || die "未知参数：$1"
         qr_target="$1"; shift ;;
       *) die "未知参数：$1（运行 ${SCRIPT_NAME} help 查看用法）" ;;

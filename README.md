@@ -1,11 +1,12 @@
 # sing-box 一键安装脚本（Debian / Ubuntu）
 
-只启用两个入站，**不含 Shadowsocks**：
+默认启用两个直连入站，**不含 Shadowsocks**；可选加一个 Cloudflare Tunnel 备用节点：
 
 | 节点 | 协议 | 端口 |
 |---|---|---|
 | 主力 | VLESS + REALITY + XTLS Vision | 随机 `20000-29999`/TCP |
 | 备用 | Hysteria2 + Salamander 混淆 | 随机 `20000-29999`/UDP |
+| 隧道备用（可选） | VLESS + WebSocket，经 Cloudflare Tunnel | 无需开放端口，客户端连域名 443 |
 
 ## 使用
 
@@ -27,6 +28,9 @@ sudo bash install-sing-box.sh install --reality-port 23456 --hy2-port 24567
 # Hysteria2 使用 Brutal 带宽目标（默认 0 = BBR，更稳、更公平）
 sudo bash install-sing-box.sh install --bandwidth 100
 
+# 加 Cloudflare Tunnel 备用节点（直连 IP 被封时切换，见下节）
+sudo bash install-sing-box.sh install --tunnel-host proxy.example.com
+
 # 查看链接 / 二维码 / 状态
 sudo bash install-sing-box.sh show
 sudo bash install-sing-box.sh qr all
@@ -44,21 +48,38 @@ sudo bash install-sing-box.sh uninstall
 
 重复运行 `install` 会保留原有端口和凭据，只更新程序与配置；只有 `rotate` 才会更换凭据。
 
+## Cloudflare Tunnel 备用节点
+
+直连时防火墙能看到你连接的服务器 IP；Tunnel 节点经 Cloudflare 转发，客户端只看到你的域名，服务器不开放任何端口，真实 IP 不暴露。代价是多绕一圈、速度稍慢，所以定位是备用：直连 IP 被封时手动切换。
+
+启用步骤：
+
+1. 打开 Cloudflare 后台 **Zero Trust → Networks → Tunnels**，创建一个隧道（类型选 Cloudflared），复制它给出的 token。
+2. 在该隧道的 **Public Hostnames** 里添加一个子域名（例如 `proxy.example.com`），服务类型选 HTTP，地址填 `localhost:28080`。
+3. 在服务器上运行：
+
+```bash
+sudo bash install-sing-box.sh install --tunnel-host proxy.example.com
+```
+
+脚本会提示粘贴 token（输入不回显），自动安装 `cloudflared`、生成 Tunnel 节点链接并验证连通性。token 只保存在服务器 `600` 权限的文件里。之后重复运行 `install` 会保留 Tunnel 节点；`--no-tunnel` 可停用移除；`qr tunnel` 单独显示它的二维码。
+
 ## 客户端导入
 
 安装完成后，产物在服务器的 `/root/sing-box-clients/`（权限已收紧，含凭据，不要公开分享）：
 
-- `links.txt`：两条节点链接。v2rayN 用“从剪贴板导入”；Clash Verge 新建 Local 本地配置后用“编辑节点”粘贴。
+- `links.txt`：节点链接（启用 Tunnel 时为三条）。v2rayN 用“从剪贴板导入”；Clash Verge 新建 Local 本地配置后用“编辑节点”粘贴。
 - `clash-verge.yaml`：Clash Verge（Mihomo）本地配置，**推荐优先用这个**，能完整保留 Hysteria2 证书指纹。
 - `sing-box-client.json`：sing-box 官方客户端本地配置（TUN + 自动测速切换）。
 - 二维码不生成图片文件：在服务器终端运行 `sudo bash install-sing-box.sh qr all`，直接扫描终端里的黑白块二维码（支持分享链接扫码的客户端）。
-- `subscription-base64.txt`：两条链接的 Base64 订阅内容。
+- `subscription-base64.txt`：节点链接的 Base64 订阅内容。
 
 关于 sing-box 官方客户端扫码：官方客户端的远程配置二维码本质上是一个 HTTPS 配置地址（`sing-box://import-remote-profile?url=...`）。脚本默认不对外托管含凭据的配置（那会多开一个端口并暴露凭据入口）；如果你已经把 `sing-box-client.json` 放到自己的 HTTPS 地址上，安装时加 `--singbox-profile-url https://...`，脚本会额外生成官方格式的导入链接和二维码。
 
 ## 安全与稳定设计
 
-- 只用 SagerNet 官方 APT 仓库安装稳定版，并校验仓库签名公钥指纹；指纹变化会停下来让你核实。
+- 只用 SagerNet 官方 APT 仓库安装 sing-box 稳定版，启用 Tunnel 时从 Cloudflare 官方仓库安装 `cloudflared`，两者都校验仓库签名公钥指纹；指纹变化会停下来让你核实。
+- Tunnel 入站只监听 `127.0.0.1`，不对外开放端口；`cloudflared` 以专用系统用户加 systemd 沙箱运行，token 不出现在命令行和 unit 文件中。
 - UUID、REALITY 密钥、Hysteria2 密码与混淆密码全部随机生成；状态文件、客户端文件权限为 `600`，目录为 `700`。
 - Hysteria2 使用自签证书 + 指纹锁定（`pinSHA256` / Clash `fingerprint` / sing-box 内嵌证书），不做无条件跳过校验。链接里的 `insecure=1` 只表示不走公共 CA 信任链，身份校验由指纹完成。
 - REALITY 目标站点会自动从候选列表中挑选并实测 TLS 1.3 + h2，测不过不用。
