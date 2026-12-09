@@ -11,7 +11,8 @@
 #   subscription-base64.txt    两条链接的 Base64 订阅内容
 #   clash-verge.yaml           Clash Verge (Mihomo) 本地配置
 #   sing-box-client.json       sing-box 官方客户端本地配置
-#   qr/*.png                   两条节点链接的二维码
+#
+# 二维码不生成图片文件，用 qr 命令在终端以黑白块直接显示。
 #
 # 安全要点：
 #   - 只使用 SagerNet 官方 APT 仓库，并校验仓库签名公钥指纹
@@ -551,7 +552,8 @@ Clash Verge:
           若被丢弃，请改用 clash-verge.yaml。
 
 sing-box 官方客户端:
-  导入 sing-box-client.json 作为本地配置；或扫描 qr/ 目录中的节点二维码
+  导入 sing-box-client.json 作为本地配置；或在服务器终端运行
+  sudo bash install-sing-box.sh qr all，用手机扫描终端里的黑白块二维码
   （支持分享链接扫码的客户端）。官方客户端的远程配置二维码需要一个
   HTTPS 托管地址，可在安装时用 --singbox-profile-url 指定后生成。
 
@@ -903,23 +905,6 @@ backup_existing() {
   chmod 600 "${BACKUP_DIR}"/* 2>/dev/null || true
 }
 
-generate_qr_pngs() {
-  install -d -m 0700 "${CLIENT_DIR}/qr"
-  local links vless hy2 profile
-  links="$(run_python links "${STATE_FILE}")"
-  vless="$(sed -n '1p' <<<"${links}")"
-  hy2="$(sed -n '2p' <<<"${links}")"
-  profile="$(sed -n '3p' <<<"${links}")"
-  qrencode -o "${CLIENT_DIR}/qr/vless-reality.png" -s 8 -m 2 "${vless}"
-  qrencode -o "${CLIENT_DIR}/qr/hysteria2.png" -s 8 -m 2 "${hy2}"
-  if [[ -n "${profile}" ]]; then
-    qrencode -o "${CLIENT_DIR}/qr/sing-box-profile.png" -s 8 -m 2 "${profile}"
-  else
-    rm -f "${CLIENT_DIR}/qr/sing-box-profile.png"
-  fi
-  chmod 600 "${CLIENT_DIR}/qr"/*.png
-}
-
 print_summary() {
   local links
   links="$(run_python links "${STATE_FILE}")"
@@ -938,10 +923,9 @@ print_summary() {
   fi
   echo
   echo "客户端文件目录：${CLIENT_DIR}（含凭据，权限已收紧）"
-  echo "  links.txt / subscription-base64.txt / clash-verge.yaml"
-  echo "  sing-box-client.json / qr/vless-reality.png / qr/hysteria2.png"
+  echo "  links.txt / subscription-base64.txt / clash-verge.yaml / sing-box-client.json"
   echo
-  echo "查看二维码：sudo bash ${SCRIPT_NAME} qr all"
+  echo "终端黑白块二维码：sudo bash ${SCRIPT_NAME} qr all"
   echo "轮换凭据：sudo bash ${SCRIPT_NAME} rotate"
 }
 
@@ -1158,7 +1142,8 @@ do_install() {
   cp -a "${work}/clients/." "${CLIENT_DIR}/"
   chmod 700 "${CLIENT_DIR}"
   chmod 600 "${CLIENT_DIR}"/* 2>/dev/null || true
-  generate_qr_pngs
+  # 二维码只在终端以黑白块显示，不生成图片；清掉旧版本留下的 qr 图片目录。
+  rm -rf "${CLIENT_DIR}/qr"
 
   # 时间同步对 REALITY/TLS 校验很重要。
   if command -v timedatectl >/dev/null 2>&1; then

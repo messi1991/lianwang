@@ -51,7 +51,7 @@ sudo bash install-sing-box.sh uninstall
 - `links.txt`：两条节点链接。v2rayN 用“从剪贴板导入”；Clash Verge 新建 Local 本地配置后用“编辑节点”粘贴。
 - `clash-verge.yaml`：Clash Verge（Mihomo）本地配置，**推荐优先用这个**，能完整保留 Hysteria2 证书指纹。
 - `sing-box-client.json`：sing-box 官方客户端本地配置（TUN + 自动测速切换）。
-- `qr/vless-reality.png`、`qr/hysteria2.png`：节点链接二维码，支持分享链接扫码的客户端可直接扫。
+- 二维码不生成图片文件：在服务器终端运行 `sudo bash install-sing-box.sh qr all`，直接扫描终端里的黑白块二维码（支持分享链接扫码的客户端）。
 - `subscription-base64.txt`：两条链接的 Base64 订阅内容。
 
 关于 sing-box 官方客户端扫码：官方客户端的远程配置二维码本质上是一个 HTTPS 配置地址（`sing-box://import-remote-profile?url=...`）。脚本默认不对外托管含凭据的配置（那会多开一个端口并暴露凭据入口）；如果你已经把 `sing-box-client.json` 放到自己的 HTTPS 地址上，安装时加 `--singbox-profile-url https://...`，脚本会额外生成官方格式的导入链接和二维码。
