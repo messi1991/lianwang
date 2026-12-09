@@ -12,9 +12,10 @@
 
 安装完成后脚本会装一个快捷命令 `sb`，之后直接用 `sb qr`、`sb show`、`sb status`、`sb rotate` 即可，不用再记脚本路径，也不用手动加 sudo。
 
-把 `install-sing-box.sh` 上传到服务器后执行：
+在服务器上下载并执行：
 
 ```bash
+curl -fsSL https://raw.githubusercontent.com/messi1991/lianwang/main/install-sing-box.sh -o install-sing-box.sh
 sudo bash install-sing-box.sh install
 ```
 
@@ -33,19 +34,14 @@ sudo bash install-sing-box.sh install --bandwidth 100
 # 加 Cloudflare Tunnel 备用节点（直连 IP 被封时切换，见下节）
 sudo bash install-sing-box.sh install --tunnel-host proxy.example.com
 
-# 查看链接 / 二维码 / 状态
-sudo bash install-sing-box.sh show
-sb qr
-sudo bash install-sing-box.sh status
-
-# 更新 sing-box 程序包
-sudo bash install-sing-box.sh update
-
-# 轮换全部端口与凭据（旧链接立即失效）
-sudo bash install-sing-box.sh rotate
-
-# 卸载本脚本的配置
-sudo bash install-sing-box.sh uninstall
+# 安装完成后用快捷命令 sb（自动加 sudo）
+sb qr        # sing-box 客户端导入二维码（终端黑白块）
+sb show      # 查看节点链接
+sb status    # 查看运行状态
+sb update    # 更新 sing-box 程序包
+sb rotate    # 轮换全部端口与凭据（旧链接立即失效）
+sb uninstall # 卸载本脚本的配置
+sb help      # 查看全部命令
 ```
 
 重复运行 `install` 会保留原有端口和凭据，只更新程序与配置；只有 `rotate` 才会更换凭据。
@@ -64,7 +60,7 @@ sudo bash install-sing-box.sh uninstall
 sudo bash install-sing-box.sh install --tunnel-host proxy.example.com
 ```
 
-脚本会提示粘贴 token（输入不回显），自动安装 `cloudflared`、生成 Tunnel 节点链接并验证连通性。token 只保存在服务器 `600` 权限的文件里。之后重复运行 `install` 会保留 Tunnel 节点；`--no-tunnel` 可停用移除；运行 `sb qr` 显示 sing-box 客户端导入二维码。
+脚本会提示粘贴 token（输入不回显），自动安装 `cloudflared`、生成 Tunnel 节点链接并验证连通性。token 只保存在服务器 `600` 权限的文件里。之后重复运行 `install` 会保留 Tunnel 节点；停用移除用 `sb install --no-tunnel`；运行 `sb qr` 显示 sing-box 客户端导入二维码。注意 Tunnel 藏的是入口：防火墙看不到服务器 IP；但流量最终从服务器出去，网站看到的出口 IP 仍是服务器 IP（你自己的家庭 IP 已被藏住），这是正常现象。
 
 ## 客户端导入
 
@@ -95,5 +91,5 @@ sudo bash install-sing-box.sh install --tunnel-host proxy.example.com
 1. **云安全组**：脚本只能改本机防火墙，云厂商安全组仍需手动放行输出的 TCP 与 UDP 端口。
 2. **非常用端口的取舍**：按需求默认随机高端口。REALITY 在 443 上最像普通 HTTPS；高端口更不显眼于常规扫描，但流量形态上不如 443 自然。需要时可用 `--reality-port 443`。
 3. **Hysteria2 带宽**：默认 BBR。若线路丢包严重且你知道服务器实际带宽，可用 `--bandwidth <Mbps>` 开启 Brutal；填得比实际带宽大很多会造成拥塞和丢包。
-4. 凭据泄露或怀疑被扫时，运行 `rotate` 全部轮换，并重新导入客户端。
+4. 凭据泄露或怀疑被扫时，运行 `sb rotate` 全部轮换，并重新导入客户端；二维码的配置下载密钥也会一并更换。
 5. **纯 IPv6 服务器**：可以使用。入站监听 `::`，不填 `--host` 时会自动探测公网 IPv6，生成的链接会自动给 IPv6 地址加方括号。两个前提：客户端所在网络必须支持 IPv6；服务器没有 NAT64/WARP 等 IPv4 出口时，只能访问支持 IPv6 的目标网站，纯 IPv4 网站会打不开。
