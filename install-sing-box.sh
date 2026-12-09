@@ -1023,7 +1023,7 @@ remove_cloudflared_service() {
 # - 其他请求一律 404
 write_profile_gateway() {
   local tunnel_port="$1"
-  install -d -m 0700 "${STATE_DIR}"
+  install -d -o root -g "${SERVICE_USER}" -m 0750 "${STATE_DIR}"
   cat >"${PROFILE_GATEWAY_FILE}" <<'PYEOF'
 #!/usr/bin/env python3
 import json, os, socket, socketserver, sys, threading
@@ -1107,7 +1107,8 @@ class Server(socketserver.ThreadingTCPServer):
 
 Server(("127.0.0.1", LISTEN_PORT), Handler).serve_forever()
 PYEOF
-  chmod 600 "${PROFILE_GATEWAY_FILE}"
+  chown root:"${SERVICE_USER}" "${PROFILE_GATEWAY_FILE}"
+  chmod 640 "${PROFILE_GATEWAY_FILE}"
   cat >"${PROFILE_UNIT_FILE}" <<EOF
 [Unit]
 Description=sing-box profile gateway for Cloudflare Tunnel
@@ -1153,7 +1154,7 @@ remove_profile_gateway() {
 
 # 把每个用户的客户端配置同步到网关可读目录，并生成密钥路径映射。
 sync_profiles() {
-  install -d -o root -g "${SERVICE_USER}" -m 0750 "${PROFILES_DIR}"
+  install -d -o root -g "${SERVICE_USER}" -m 0750 "${STATE_DIR}" "${PROFILES_DIR}"
   local username src
   while IFS= read -r username; do
     if [[ "${username}" == "default" ]]; then
