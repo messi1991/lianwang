@@ -12,7 +12,8 @@
 #   clash-verge.yaml           Clash Verge (Mihomo) 本地配置
 #   sing-box-client.json       sing-box 官方客户端本地配置
 #
-# 二维码不生成图片文件，用 qr 命令在终端以黑白块直接显示。
+# 二维码只支持 sing-box 官方客户端导入：qr 命令在终端以黑白块显示
+# sing-box://import-remote-profile 远程配置二维码，不生成图片文件。
 # 可选 Cloudflare Tunnel 备用节点（VLESS + WebSocket）：直连 IP 被封时切换，
 # 客户端只看到 Cloudflare 域名，不暴露服务器 IP。
 #
@@ -51,6 +52,10 @@ readonly TUNNEL_TOKEN_FILE="${STATE_DIR}/cf-tunnel-token"
 readonly TUNNEL_ENV_FILE="${STATE_DIR}/cloudflared.env"
 readonly TUNNEL_UNIT_FILE="/etc/systemd/system/sing-box-cloudflared.service"
 readonly TUNNEL_SERVICE_NAME="sing-box-cloudflared"
+readonly PROFILE_GATEWAY_FILE="${STATE_DIR}/profile-gateway.py"
+readonly PROFILE_COPY_FILE="${STATE_DIR}/sing-box-client.json"
+readonly PROFILE_UNIT_FILE="/etc/systemd/system/sing-box-profile.service"
+readonly PROFILE_SERVICE_NAME="sing-box-profile"
 readonly TUNNEL_DEFAULT_PORT=28080
 readonly PORT_MIN=20000
 readonly PORT_MAX=29999
@@ -89,7 +94,7 @@ usage() {
 命令:
   install    安装/更新并配置 sing-box（默认命令，重复运行保留原凭据）
   show       显示节点链接和客户端文件位置
-  qr         在终端显示二维码: qr [all|vless|hy2|tunnel|profile]
+  qr         显示 sing-box 客户端导入二维码（终端黑白块，需启用 Tunnel）
   status     查看服务状态和监听端口
   update     只更新 sing-box 程序包并重启服务
   rotate     轮换全部端口、凭据和 Hysteria2 证书（旧链接立即失效）
@@ -126,7 +131,7 @@ install / rotate 选项:
   sudo bash ${SCRIPT_NAME} install --host proxy.example.com --name Tokyo
   sudo bash ${SCRIPT_NAME} install --host 203.0.113.10 --bandwidth 100
   sudo bash ${SCRIPT_NAME} install --tunnel-host proxy.example.com
-  sudo bash ${SCRIPT_NAME} qr vless
+  sudo bash ${SCRIPT_NAME} qr
   sudo bash ${SCRIPT_NAME} rotate --yes
 
 注意:
@@ -390,7 +395,9 @@ def server_config(s, cert_path, key_path):
             "type": "vless",
             "tag": "vless-tunnel-in",
             "listen": "127.0.0.1",
-            "listen_port": s["tunnel_port"],
+            # tunnel_port 由本机网关监听（同时提供 sing-box 配置下载），
+            # WebSocket 流量转发到 tunnel_port+1 的这个入站。
+            "listen_port": s["tunnel_port"] + 1,
             "users": [{"name": s["name"], "uuid": s["tunnel_uuid"]}],
             "transport": {
                 "type": "ws",
@@ -661,10 +668,9 @@ Clash Verge:
           若被丢弃，请改用 clash-verge.yaml。
 
 sing-box 官方客户端:
-  导入 sing-box-client.json 作为本地配置；或在服务器终端运行
-  sudo bash install-sing-box.sh qr all，用手机扫描终端里的黑白块二维码
-  （支持分享链接扫码的客户端）。官方客户端的远程配置二维码需要一个
-  HTTPS 托管地址，可在安装时用 --singbox-profile-url 指定后生成。
+  在服务器终端运行 sudo bash install-sing-box.sh qr，用 sing-box 客户端
+  扫描终端里的黑白块二维码即可导入全部节点（需启用 Tunnel 备用节点）。
+  也可以导入 sing-box-client.json 作为本地配置。
 
 {tn}
 端口（请在云安全组放行）:
@@ -693,20 +699,31 @@ def cmd_render(args):
                  json.dumps(singbox_client_config(s, cert_pem),
                             ensure_ascii=False, indent=2) + "\n")
     atomic_write(os.path.join(client_dir, "README.txt"), client_readme(s))
-    if s.get("profile_url"):
-        import_link = "sing-box://import-remote-profile?url=%s#%s" % (
-            quote(s["profile_url"], safe=""), quote(s["name"], safe=""))
+    import_link = build_import_link(s)
+    if import_link:
         atomic_write(os.path.join(client_dir, "sing-box-import-link.txt"),
                      import_link + "\n")
+
+def build_import_link(s):
+    # sing-box 官方客户端只认远程配置导入链接。启用 Tunnel 时配置经
+    # 隧道域名下的随机密钥路径提供；否则用用户自备的托管地址。
+    if s.get("tunnel_host") and s.get("profile_secret"):
+        url = "https://%s/%s" % (s["tunnel_host"], s["profile_secret"])
+    elif s.get("profile_url"):
+        url = s["profile_url"]
+    else:
+        return None
+    return "sing-box://import-remote-profile?url=%s#%s" % (
+        quote(url, safe=""), quote(s["name"], safe=""))
 
 def cmd_links(args):
     s = load_state(args[0])
     for link in build_links(s):
         if link:
             print(link)
-    if s.get("profile_url"):
-        print("sing-box://import-remote-profile?url=%s#%s" % (
-            quote(s["profile_url"], safe=""), quote(s["name"], safe="")))
+    import_link = build_import_link(s)
+    if import_link:
+        print(import_link)
 
 def cmd_get(args):
     s = load_state(args[0])
@@ -877,6 +894,134 @@ EOF
 remove_cloudflared_service() {
   systemctl disable --now "${TUNNEL_SERVICE_NAME}" >/dev/null 2>&1 || true
   rm -f "${TUNNEL_UNIT_FILE}" "${TUNNEL_ENV_FILE}" "${TUNNEL_TOKEN_FILE}"
+  systemctl daemon-reload >/dev/null 2>&1 || true
+}
+
+# 本机网关：监听 127.0.0.1:tunnel_port，cloudflared 转发到这里。
+# - WebSocket 升级请求转发到 tunnel_port+1 的 sing-box Tunnel 入站
+# - GET /<profile_secret> 返回 sing-box 客户端配置（供官方客户端扫码导入）
+# - 其他请求一律 404
+write_profile_gateway() {
+  local tunnel_port="$1" profile_secret="$2"
+  install -d -m 0700 "${STATE_DIR}"
+  cat >"${PROFILE_GATEWAY_FILE}" <<'PYEOF'
+#!/usr/bin/env python3
+import os, socket, socketserver, sys, threading
+
+LISTEN_PORT = int(sys.argv[1])
+BACKEND_PORT = int(sys.argv[2])
+SECRET_PATH = "/" + sys.argv[3]
+PROFILE_FILE = sys.argv[4]
+
+def relay(a, b):
+    try:
+        while True:
+            data = a.recv(65536)
+            if not data:
+                break
+            b.sendall(data)
+    except OSError:
+        pass
+    finally:
+        for s in (a, b):
+            try:
+                s.shutdown(socket.SHUT_RDWR)
+            except OSError:
+                pass
+
+class Handler(socketserver.BaseRequestHandler):
+    def handle(self):
+        self.request.settimeout(30)
+        buf = b""
+        try:
+            while b"\r\n\r\n" not in buf and len(buf) < 65536:
+                chunk = self.request.recv(4096)
+                if not chunk:
+                    return
+                buf += chunk
+        except OSError:
+            return
+        head, _, rest = buf.partition(b"\r\n\r\n")
+        lines = head.decode("iso-8859-1", "replace").split("\r\n")
+        parts = lines[0].split(" ") if lines else []
+        method = parts[0] if parts else ""
+        path = parts[1] if len(parts) > 1 else ""
+        headers = {}
+        for line in lines[1:]:
+            if ":" in line:
+                k, v = line.split(":", 1)
+                headers[k.strip().lower()] = v.strip().lower()
+        if headers.get("upgrade") == "websocket":
+            try:
+                backend = socket.create_connection(("127.0.0.1", BACKEND_PORT), timeout=10)
+            except OSError:
+                self.request.sendall(b"HTTP/1.1 502 Bad Gateway\r\nContent-Length: 0\r\n\r\n")
+                return
+            backend.sendall(head + b"\r\n\r\n" + rest)
+            t = threading.Thread(target=relay, args=(self.request, backend), daemon=True)
+            t.start()
+            relay(backend, self.request)
+            return
+        if method == "GET" and path == SECRET_PATH:
+            try:
+                with open(PROFILE_FILE, "rb") as f:
+                    body = f.read()
+            except OSError:
+                body = None
+            if body is not None:
+                resp = (b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\n"
+                        b"Cache-Control: no-store\r\nContent-Length: " +
+                        str(len(body)).encode() + b"\r\n\r\n" + body)
+                self.request.sendall(resp)
+                return
+        self.request.sendall(b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\n\r\n")
+
+class Server(socketserver.ThreadingTCPServer):
+    daemon_threads = True
+    allow_reuse_address = True
+
+Server(("127.0.0.1", LISTEN_PORT), Handler).serve_forever()
+PYEOF
+  chmod 600 "${PROFILE_GATEWAY_FILE}"
+  cat >"${PROFILE_UNIT_FILE}" <<EOF
+[Unit]
+Description=sing-box profile gateway for Cloudflare Tunnel
+After=network.target ${SERVICE_NAME}.service
+
+[Service]
+Type=simple
+User=${SERVICE_USER}
+ExecStart=/usr/bin/python3 ${PROFILE_GATEWAY_FILE} ${tunnel_port} $((tunnel_port + 1)) ${profile_secret} ${PROFILE_COPY_FILE}
+Restart=on-failure
+RestartSec=5s
+NoNewPrivileges=true
+PrivateTmp=true
+PrivateDevices=true
+ProtectSystem=strict
+ProtectHome=true
+ProtectKernelTunables=true
+ProtectKernelModules=true
+ProtectControlGroups=true
+CapabilityBoundingSet=
+AmbientCapabilities=
+RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX
+MemoryDenyWriteExecute=true
+LockPersonality=true
+RestrictRealtime=true
+RestrictSUIDSGID=true
+
+[Install]
+WantedBy=multi-user.target
+EOF
+  chmod 644 "${PROFILE_UNIT_FILE}"
+  systemctl daemon-reload
+  systemctl enable "${PROFILE_SERVICE_NAME}" >/dev/null 2>&1 || true
+  systemctl restart "${PROFILE_SERVICE_NAME}"
+}
+
+remove_profile_gateway() {
+  systemctl disable --now "${PROFILE_SERVICE_NAME}" >/dev/null 2>&1 || true
+  rm -f "${PROFILE_UNIT_FILE}" "${PROFILE_GATEWAY_FILE}" "${PROFILE_COPY_FILE}"
   systemctl daemon-reload >/dev/null 2>&1 || true
 }
 
@@ -1159,7 +1304,7 @@ print_summary() {
   echo "客户端文件目录：${CLIENT_DIR}（含凭据，权限已收紧）"
   echo "  links.txt / subscription-base64.txt / clash-verge.yaml / sing-box-client.json"
   echo
-  echo "终端黑白块二维码：sudo bash ${SCRIPT_NAME} qr all"
+  echo "sing-box 导入二维码：sudo bash ${SCRIPT_NAME} qr"
   echo "轮换凭据：sudo bash ${SCRIPT_NAME} rotate"
 }
 
@@ -1352,6 +1497,14 @@ do_install() {
     fi
     [[ -n "${tunnel_uuid}" ]] || tunnel_uuid="$(sing-box generate uuid)"
     [[ -n "${tunnel_path}" ]] || tunnel_path="/ws-$(openssl rand -hex 8)"
+    (( tunnel_port <= 65534 )) || die "Tunnel 本地端口不能超过 65534（后端入站使用下一个端口）。"
+    [[ $((tunnel_port + 1)) != "${reality_port}" && $((tunnel_port + 1)) != "${hy2_port}" ]] \
+      || die "Tunnel 后端端口 $((tunnel_port + 1)) 与直连端口冲突，请换 --tunnel-port。"
+    local profile_secret=""
+    if [[ ${have_state} -eq 1 && ${ROTATE} -eq 0 ]]; then
+      profile_secret="$(state_get profile_secret)"
+    fi
+    [[ -n "${profile_secret}" ]] || profile_secret="$(openssl rand -hex 16)"
     # token 来源：--tunnel-token-file > 环境变量 > 已保存 > 终端隐藏输入
     if [[ -n "${OPT_TUNNEL_TOKEN_FILE}" ]]; then
       [[ -r "${OPT_TUNNEL_TOKEN_FILE}" ]] \
@@ -1371,6 +1524,7 @@ do_install() {
     install_cloudflared_package
   else
     tunnel_port="${TUNNEL_DEFAULT_PORT}"
+    local profile_secret=""
   fi
 
   # ---- 准备候选文件（先校验，成功后才替换线上配置） ----
@@ -1401,7 +1555,8 @@ do_install() {
     clash_port "${clash_port}" clash_dns_port "${clash_dns_port}" \
     profile_url "${profile_url}" \
     tunnel_host "${tunnel_host}" tunnel_port "${tunnel_port}" \
-    tunnel_uuid "${tunnel_uuid}" tunnel_path "${tunnel_path}"
+    tunnel_uuid "${tunnel_uuid}" tunnel_path "${tunnel_path}" \
+    profile_secret "${profile_secret}"
 
   install -d -m 0700 "${work}/clients"
   run_python render "${work}/state.json" "${work}/config.json" "${work}/clients" \
@@ -1475,6 +1630,10 @@ do_install() {
   fi
 
   if [[ -n "${tunnel_host}" ]]; then
+    install -o root -g "${SERVICE_USER}" -m 0640 \
+      "${CLIENT_DIR}/sing-box-client.json" "${PROFILE_COPY_FILE}"
+    write_profile_gateway "${tunnel_port}" "${profile_secret}" \
+      || warn "本机配置网关启动失败，sing-box 扫码导入可能不可用；查看日志：journalctl -u ${PROFILE_SERVICE_NAME} -n 50 --no-pager"
     log "启动 cloudflared（Tunnel 备用节点 ${tunnel_host} -> 127.0.0.1:${tunnel_port}）..."
     if write_cloudflared_service "${tunnel_token}"; then
       verify_tunnel "${tunnel_host}" "${tunnel_path}" || true
@@ -1483,6 +1642,7 @@ do_install() {
     fi
   elif [[ ${OPT_NO_TUNNEL} -eq 1 ]]; then
     remove_cloudflared_service
+    remove_profile_gateway
     log "已停用并移除 Tunnel 备用节点。"
   fi
 
@@ -1507,50 +1667,14 @@ do_show() {
 do_qr() {
   require_installed
   command -v qrencode >/dev/null 2>&1 || die "缺少 qrencode，请重新运行 install 或 apt install qrencode。"
-  local which="${1:-all}" links vless hy2 tunnel profile
-  links="$(run_python links "${STATE_FILE}")"
-  vless="$(grep -m1 'security=reality' <<<"${links}" || true)"
-  hy2="$(grep -m1 '^hysteria2://' <<<"${links}" || true)"
-  tunnel="$(grep -m1 'type=ws' <<<"${links}" || true)"
-  profile="$(grep -m1 '^sing-box://' <<<"${links}" || true)"
-  case "${which}" in
-    vless)
-      echo "VLESS REALITY（$(state_get reality_port)/TCP）"
-      qrencode -t ANSIUTF8 -m 2 "${vless}"
-      ;;
-    hy2|hysteria2)
-      echo "Hysteria2（$(state_get hy2_port)/UDP）"
-      qrencode -t ANSIUTF8 -m 2 "${hy2}"
-      ;;
-    tunnel)
-      [[ -n "${tunnel}" ]] || die "未启用 Tunnel 备用节点；安装时加 --tunnel-host <域名> 启用。"
-      echo "Cloudflare Tunnel 备用（$(state_get tunnel_host)）"
-      qrencode -t ANSIUTF8 -m 2 "${tunnel}"
-      ;;
-    profile)
-      [[ -n "${profile}" ]] || die "未设置 --singbox-profile-url，没有远程配置二维码；可用 qr vless / qr hy2 扫节点链接，或导入 ${CLIENT_DIR}/sing-box-client.json。"
-      echo "sing-box 远程配置导入"
-      qrencode -t ANSIUTF8 -m 2 "${profile}"
-      ;;
-    all)
-      echo "VLESS REALITY（$(state_get reality_port)/TCP）"
-      qrencode -t ANSIUTF8 -m 2 "${vless}"
-      echo
-      echo "Hysteria2（$(state_get hy2_port)/UDP）"
-      qrencode -t ANSIUTF8 -m 2 "${hy2}"
-      if [[ -n "${tunnel}" ]]; then
-        echo
-        echo "Cloudflare Tunnel 备用（$(state_get tunnel_host)）"
-        qrencode -t ANSIUTF8 -m 2 "${tunnel}"
-      fi
-      if [[ -n "${profile}" ]]; then
-        echo
-        echo "sing-box 远程配置导入"
-        qrencode -t ANSIUTF8 -m 2 "${profile}"
-      fi
-      ;;
-    *) die "qr 参数只能是 all、vless、hy2、tunnel 或 profile。" ;;
-  esac
+  # 二维码只支持 sing-box 官方客户端：远程配置导入链接，一次导入全部节点。
+  local import_link
+  import_link="$(run_python links "${STATE_FILE}" | grep -m1 '^sing-box://' || true)"
+  [[ -n "${import_link}" ]] \
+    || die "sing-box 扫码导入需要启用 Tunnel 备用节点（配置经隧道域名提供），或用 --singbox-profile-url 指定你已托管的配置地址。启用示例：sudo bash ${SCRIPT_NAME} install --tunnel-host sb1.example.com"
+  echo "用 sing-box 客户端扫描下面的二维码，导入全部节点："
+  qrencode -t ANSIUTF8 -m 2 "${import_link}"
+  echo "注意：二维码含配置下载密钥，不要截图分享给别人。"
 }
 
 do_status() {
@@ -1599,6 +1723,7 @@ do_uninstall() {
   fi
   systemctl disable --now "${SERVICE_NAME}" >/dev/null 2>&1 || true
   remove_cloudflared_service
+  remove_profile_gateway
   firewall_remove "${reality_port}" "${hy2_port}"
   rm -f "${CONFIG_FILE}" "${CERT_FILE}" "${KEY_FILE}" "${OVERRIDE_FILE}" "${SYSCTL_FILE}"
   rm -rf "${STATE_DIR}" "${CLIENT_DIR}"
@@ -1646,7 +1771,7 @@ main() {
       --purge-package) OPT_PURGE_PACKAGE=1; shift ;;
       --yes|-y) OPT_YES=1; shift ;;
       --help|-h) usage; exit 0 ;;
-      all|vless|hy2|hysteria2|tunnel|profile)
+      all|profile)
         [[ "${command}" == "qr" ]] || die "未知参数：$1"
         qr_target="$1"; shift ;;
       *) die "未知参数：$1（运行 ${SCRIPT_NAME} help 查看用法）" ;;
@@ -1658,7 +1783,7 @@ main() {
     install) require_root "${original_args[@]}"; do_install ;;
     rotate) ROTATE=1; require_root "${original_args[@]}"; do_install ;;
     show) require_root "${original_args[@]}"; do_show ;;
-    qr) require_root "${original_args[@]}"; do_qr "${qr_target:-all}" ;;
+    qr) require_root "${original_args[@]}"; do_qr ;;
     status) require_root "${original_args[@]}"; do_status ;;
     update) require_root "${original_args[@]}"; do_update ;;
     uninstall) require_root "${original_args[@]}"; do_uninstall ;;

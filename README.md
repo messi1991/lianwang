@@ -33,7 +33,7 @@ sudo bash install-sing-box.sh install --tunnel-host proxy.example.com
 
 # 查看链接 / 二维码 / 状态
 sudo bash install-sing-box.sh show
-sudo bash install-sing-box.sh qr all
+sudo bash install-sing-box.sh qr
 sudo bash install-sing-box.sh status
 
 # 更新 sing-box 程序包
@@ -62,7 +62,7 @@ sudo bash install-sing-box.sh uninstall
 sudo bash install-sing-box.sh install --tunnel-host proxy.example.com
 ```
 
-脚本会提示粘贴 token（输入不回显），自动安装 `cloudflared`、生成 Tunnel 节点链接并验证连通性。token 只保存在服务器 `600` 权限的文件里。之后重复运行 `install` 会保留 Tunnel 节点；`--no-tunnel` 可停用移除；`qr tunnel` 单独显示它的二维码。
+脚本会提示粘贴 token（输入不回显），自动安装 `cloudflared`、生成 Tunnel 节点链接并验证连通性。token 只保存在服务器 `600` 权限的文件里。之后重复运行 `install` 会保留 Tunnel 节点；`--no-tunnel` 可停用移除；运行 `sudo bash install-sing-box.sh qr` 显示 sing-box 客户端导入二维码。
 
 ## 客户端导入
 
@@ -71,10 +71,10 @@ sudo bash install-sing-box.sh install --tunnel-host proxy.example.com
 - `links.txt`：节点链接（启用 Tunnel 时为三条）。v2rayN 用“从剪贴板导入”；Clash Verge 新建 Local 本地配置后用“编辑节点”粘贴。
 - `clash-verge.yaml`：Clash Verge（Mihomo）本地配置，**推荐优先用这个**，能完整保留 Hysteria2 证书指纹。
 - `sing-box-client.json`：sing-box 官方客户端本地配置（TUN + 自动测速切换）。
-- 二维码不生成图片文件：在服务器终端运行 `sudo bash install-sing-box.sh qr all`，直接扫描终端里的黑白块二维码（支持分享链接扫码的客户端）。
+- 二维码只支持 sing-box 官方客户端导入，不生成图片文件：在服务器终端运行 `sudo bash install-sing-box.sh qr`，用 sing-box 客户端扫描终端里的黑白块二维码，一次导入全部节点（需启用 Tunnel 备用节点，配置经隧道域名下的随机密钥路径提供）。二维码含配置下载密钥，不要截图分享。
 - `subscription-base64.txt`：节点链接的 Base64 订阅内容。
 
-关于 sing-box 官方客户端扫码：官方客户端的远程配置二维码本质上是一个 HTTPS 配置地址（`sing-box://import-remote-profile?url=...`）。脚本默认不对外托管含凭据的配置（那会多开一个端口并暴露凭据入口）；如果你已经把 `sing-box-client.json` 放到自己的 HTTPS 地址上，安装时加 `--singbox-profile-url https://...`，脚本会额外生成官方格式的导入链接和二维码。
+关于 sing-box 官方客户端扫码：官方客户端只认远程配置导入链接（`sing-box://import-remote-profile?url=...`），不认单节点分享链接。启用 Tunnel 时，脚本在本机网关上以随机密钥路径提供客户端配置，扫码即可导入并自动更新；未启用 Tunnel 时，可用 `--singbox-profile-url` 指定你自己托管的配置 HTTPS 地址。
 
 ## 安全与稳定设计
 
