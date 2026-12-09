@@ -1024,6 +1024,8 @@ remove_cloudflared_service() {
 write_profile_gateway() {
   local tunnel_port="$1"
   install -d -o root -g "${SERVICE_USER}" -m 0750 "${STATE_DIR}"
+  chown root:"${SERVICE_USER}" "${STATE_DIR}"
+  chmod 750 "${STATE_DIR}"
   cat >"${PROFILE_GATEWAY_FILE}" <<'PYEOF'
 #!/usr/bin/env python3
 import json, os, socket, socketserver, sys, threading
@@ -1155,6 +1157,8 @@ remove_profile_gateway() {
 # 把每个用户的客户端配置同步到网关可读目录，并生成密钥路径映射。
 sync_profiles() {
   install -d -o root -g "${SERVICE_USER}" -m 0750 "${STATE_DIR}" "${PROFILES_DIR}"
+  chown root:"${SERVICE_USER}" "${STATE_DIR}" "${PROFILES_DIR}"
+  chmod 750 "${STATE_DIR}" "${PROFILES_DIR}"
   local username src
   while IFS= read -r username; do
     if [[ "${username}" == "default" ]]; then
