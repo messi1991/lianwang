@@ -968,7 +968,9 @@ install_cloudflared_package() {
 # 不出现在命令行和 unit 文件中。
 write_cloudflared_service() {
   local token="$1"
-  install -d -m 0700 "${STATE_DIR}"
+  install -d -o root -g "${SERVICE_USER}" -m 0750 "${STATE_DIR}"
+  chown root:"${SERVICE_USER}" "${STATE_DIR}"
+  chmod 750 "${STATE_DIR}"
   printf '%s\n' "${token}" >"${TUNNEL_TOKEN_FILE}"
   chmod 600 "${TUNNEL_TOKEN_FILE}"
   printf 'TUNNEL_TOKEN=%s\n' "${token}" >"${TUNNEL_ENV_FILE}"
@@ -1479,7 +1481,9 @@ do_install() {
   apt_install_prereqs
   install_singbox_package
   ensure_service_user
-  install -d -m 0700 "${STATE_DIR}" "${BACKUP_DIR}"
+  install -d -o root -g "${SERVICE_USER}" -m 0750 "${STATE_DIR}"
+  chown root:"${SERVICE_USER}" "${STATE_DIR}"
+  chmod 750 "${STATE_DIR}" "${BACKUP_DIR}"
 
   local have_state=0
   [[ -f "${STATE_FILE}" ]] && have_state=1
