@@ -85,6 +85,8 @@ OPT_NO_SYSCTL=0
 OPT_ALLOW_SMTP=0
 OPT_ALLOW_NEW_APT_KEY=0
 OPT_PURGE_PACKAGE=0
+OPT_WARP=0
+OPT_NO_WARP=0
 ROTATE=0
 
 log()  { printf '\033[1;32m[+]\033[0m %s\n' "$*"; }
@@ -100,6 +102,7 @@ usage() {
   install    安装/更新并配置 sing-box（默认命令，重复运行保留原凭据）
   show       显示节点链接和客户端文件位置
   qr [用户]  显示 sing-box 客户端导入二维码（终端黑白块，需启用 Tunnel）
+  warp       WARP 出口（IPv4 网站走 WARP）: warp on / warp off / warp status
   user       多用户管理: user add <名称> / user list / user show <名称> /
              user qr <名称> / user del <名称>
   status     查看服务状态和监听端口
@@ -124,6 +127,9 @@ install / rotate 选项:
                               不填则依次用环境变量 CF_TUNNEL_TOKEN、已保存的
                               token，或在终端隐藏输入
   --no-tunnel                停用并移除 Tunnel 备用节点
+  --warp                     启用 WARP 出口：IPv4 目标网站走 Cloudflare WARP
+                              （纯 IPv6 服务器访问 IPv4 网站用），IPv6 仍直连
+  --no-warp                  停用 WARP 出口
   --singbox-profile-url <URL> 你已托管的 sing-box JSON 的 HTTPS 地址，
                               脚本会额外生成 sing-box:// 远程配置导入二维码
   --allow-smtp               允许经代理发送 SMTP（默认拒绝 25/465/587 出站）
@@ -402,6 +408,9 @@ def server_config(s, cert_path, key_path):
     rules = [{"ip_is_private": True, "action": "reject"}]
     if not s.get("allow_smtp"):
         rules.append({"port": [25, 465, 587], "action": "reject"})
+    if s.get("warp_enabled"):
+        # 只让 IPv4 目标走 WARP，IPv6 目标保持服务器原生直连。
+        rules.append({"ip_version": 4, "action": "route", "outbound": "warp-out"})
 
     inbounds = [
             {
@@ -449,11 +458,30 @@ def server_config(s, cert_path, key_path):
                 "headers": {"Host": s["tunnel_host"]},
             },
         })
-    return {
+    config = {
         "log": {"level": "info", "timestamp": True},
         "inbounds": inbounds,
-        "route": {"rules": rules},
+        "outbounds": [{"type": "direct", "tag": "direct"}],
+        "route": {"rules": rules, "final": "direct"},
     }
+    if s.get("warp_enabled"):
+        reserved = [int(x) for x in str(s.get("warp_reserved", "")).split(",") if x != ""]
+        config["endpoints"] = [{
+            "type": "wireguard",
+            "tag": "warp-out",
+            "mtu": 1280,
+            "address": [s["warp_address4"] + "/32", s["warp_address6"] + "/128"],
+            "private_key": s["warp_private_key"],
+            "peers": [{
+                "address": s["warp_endpoint"],
+                "port": 2408,
+                "public_key": s["warp_peer_public_key"],
+                "allowed_ips": ["0.0.0.0/0", "::/0"],
+                "persistent_keepalive_interval": 25,
+                "reserved": reserved,
+            }],
+        }]
+    return config
 
 def client_outbounds(s, cert_pem):
     vless = {
@@ -826,6 +854,75 @@ def cmd_users_rotate(args):
         user.update(new_credentials())
     save_state(path, s)
 
+def cmd_warp_register(args):
+    # warp-register <state>：注册免费 WARP 设备并把凭据写入状态（仅存本机）。
+    import datetime
+    import subprocess
+    import tempfile
+    import urllib.request
+    path = args[0]
+    s = load_state(path)
+    if s.get("warp_private_key"):
+        s["warp_enabled"] = True
+        save_state(path, s)
+        return
+    with tempfile.TemporaryDirectory() as tmp:
+        key_file = os.path.join(tmp, "key.pem")
+        subprocess.run(["openssl", "genpkey", "-algorithm", "X25519",
+                        "-out", key_file], check=True, capture_output=True)
+        priv_der = subprocess.run(["openssl", "pkey", "-in", key_file,
+                                   "-outform", "DER"], check=True,
+                                  capture_output=True).stdout
+        pub_der = subprocess.run(["openssl", "pkey", "-in", key_file, "-pubout",
+                                  "-outform", "DER"], check=True,
+                                 capture_output=True).stdout
+    private_key = base64.b64encode(priv_der[-32:]).decode()
+    public_key = base64.b64encode(pub_der[-32:]).decode()
+    body = {
+        "key": public_key,
+        "install_id": str(uuid_module.uuid4()),
+        "fcm_token": "",
+        "tos": datetime.datetime.now(datetime.timezone.utc).strftime(
+            "%Y-%m-%dT%H:%M:%S.000Z"),
+        "model": "Pixel 7",
+        "serial_number": str(uuid_module.uuid4()),
+        "locale": "en_US",
+        "type": "Android",
+    }
+    req = urllib.request.Request(
+        "https://api.cloudflareclient.com/v0a2158/reg",
+        data=json.dumps(body).encode(),
+        headers={"Content-Type": "application/json",
+                 "User-Agent": "okhttp/3.12.1",
+                 "CF-Client-Version": "a-6.10-2158"},
+        method="POST")
+    with urllib.request.urlopen(req, timeout=30) as resp:
+        data = json.load(resp)
+    cfg = data["config"]
+    addresses = cfg["interface"]["addresses"]
+    peer = cfg["peers"][0]
+    endpoint_v6 = peer["endpoint"].get("v6", "")
+    # 纯 IPv6 服务器要用 IPv6 端点；去掉 [地址]:端口 形式里的括号和端口。
+    endpoint = endpoint_v6.rsplit("]:", 1)[0].lstrip("[") if endpoint_v6 else \
+        peer["endpoint"]["host"].rsplit(":", 1)[0]
+    reserved = list(base64.b64decode(cfg["client_id"]))
+    s.update({
+        "warp_enabled": True,
+        "warp_private_key": private_key,
+        "warp_address4": addresses["v4"],
+        "warp_address6": addresses["v6"],
+        "warp_peer_public_key": peer["public_key"],
+        "warp_endpoint": endpoint,
+        "warp_reserved": ",".join(str(x) for x in reserved),
+    })
+    save_state(path, s)
+
+def cmd_warp_set(args):
+    path = args[0]
+    s = load_state(path)
+    s["warp_enabled"] = (args[1] == "on")
+    save_state(path, s)
+
 def cmd_profile_map(args):
     # profile-map <state> <map_out>：密钥路径 -> 配置文件名
     s = load_state(args[0])
@@ -878,6 +975,10 @@ if __name__ == "__main__":
         cmd_users_rotate(rest)
     elif cmd == "profile-map":
         cmd_profile_map(rest)
+    elif cmd == "warp-register":
+        cmd_warp_register(rest)
+    elif cmd == "warp-set":
+        cmd_warp_set(rest)
     else:
         sys.exit("unknown python helper command: " + cmd)
 PYEOF
@@ -1717,6 +1818,13 @@ do_install() {
   if [[ ${ROTATE} -eq 1 ]]; then
     run_python users-rotate "${work}/state.json"
   fi
+  if [[ ${OPT_WARP} -eq 1 ]]; then
+    log "注册/启用 WARP 出口（IPv4 网站走 WARP）..."
+    run_python warp-register "${work}/state.json" \
+      || die "WARP 注册失败，请稍后重试；现有配置未修改。"
+  elif [[ ${OPT_NO_WARP} -eq 1 ]]; then
+    run_python warp-set "${work}/state.json" off
+  fi
 
   install -d -m 0700 "${work}/clients"
   run_python render "${work}/state.json" "${work}/config.json" "${work}/clients" \
@@ -1928,6 +2036,55 @@ do_user() {
   esac
 }
 
+do_warp() {
+  require_installed
+  check_os
+  local action="${1:-status}"
+  case "${action}" in
+    status)
+      if [[ "$(state_get warp_enabled)" == "1" ]]; then
+        echo "WARP 出口: 已启用（IPv4 网站走 WARP，IPv6 直连）"
+      else
+        echo "WARP 出口: 未启用（开启: sb warp on）"
+      fi
+      ;;
+    on|off)
+      acquire_lock
+      local backup_state backup_config
+      backup_state="$(mktemp)"; backup_config="$(mktemp)"
+      cp -a "${STATE_FILE}" "${backup_state}"
+      cp -a "${CONFIG_FILE}" "${backup_config}"
+      if [[ "${action}" == "on" ]]; then
+        log "注册/启用 WARP 出口..."
+        if ! run_python warp-register "${STATE_FILE}"; then
+          rm -f "${backup_state}" "${backup_config}"
+          die "WARP 注册失败，请稍后重试；现有配置未修改。"
+        fi
+      else
+        run_python warp-set "${STATE_FILE}" off
+      fi
+      if apply_user_change; then
+        rm -f "${backup_state}" "${backup_config}"
+        if [[ "${action}" == "on" ]]; then
+          log "WARP 出口已启用：IPv4 网站走 WARP，IPv6 网站仍直连。"
+        else
+          log "WARP 出口已停用。"
+        fi
+      else
+        warn "应用 WARP 变更失败，正在回滚..."
+        install -o root -g root -m 0600 "${backup_state}" "${STATE_FILE}"
+        install -o root -g "${SERVICE_USER}" -m 0640 "${backup_config}" "${CONFIG_FILE}"
+        rm -f "${backup_state}" "${backup_config}"
+        systemctl restart "${SERVICE_NAME}" >/dev/null 2>&1 || true
+        die "WARP 变更未生效，已回滚。查看日志: journalctl -u ${SERVICE_NAME} -n 50 --no-pager"
+      fi
+      ;;
+    *)
+      die "用法: sb warp on|off|status"
+      ;;
+  esac
+}
+
 do_status() {
   require_installed
   systemctl --no-pager --full status "${SERVICE_NAME}" || true
@@ -1939,6 +2096,9 @@ do_status() {
   echo "Hysteria2    : $(state_get hy2_port)/UDP"
   if [[ -n "$(state_get tunnel_host)" ]]; then
     echo "Tunnel 备用  : $(state_get tunnel_host) -> 127.0.0.1:$(state_get tunnel_port)（cloudflared: $(systemctl is-active "${TUNNEL_SERVICE_NAME}" 2>/dev/null || echo unknown)）"
+  fi
+  if [[ "$(state_get warp_enabled)" == "1" ]]; then
+    echo "WARP 出口    : 已启用（IPv4 网站走 WARP）"
   fi
   echo "客户端文件   : ${CLIENT_DIR}"
 }
@@ -2014,6 +2174,8 @@ main() {
       --tunnel-port) OPT_TUNNEL_PORT="${2:?--tunnel-port 需要参数}"; shift 2 ;;
       --tunnel-token-file) OPT_TUNNEL_TOKEN_FILE="${2:?--tunnel-token-file 需要参数}"; shift 2 ;;
       --no-tunnel) OPT_NO_TUNNEL=1; shift ;;
+      --warp) OPT_WARP=1; shift ;;
+      --no-warp) OPT_NO_WARP=1; shift ;;
       --allow-smtp) OPT_ALLOW_SMTP=1; shift ;;
       --skip-sni-check) OPT_SKIP_SNI_CHECK=1; shift ;;
       --no-firewall) OPT_NO_FIREWALL=1; shift ;;
@@ -2036,6 +2198,7 @@ main() {
     show) require_root "${original_args[@]}"; do_show ;;
     qr) require_root "${original_args[@]}"; do_qr "${positionals[0]:-default}" ;;
     user) require_root "${original_args[@]}"; do_user "${positionals[@]}" ;;
+    warp) require_root "${original_args[@]}"; do_warp "${positionals[@]}" ;;
     status) require_root "${original_args[@]}"; do_status ;;
     update) require_root "${original_args[@]}"; do_update ;;
     uninstall) require_root "${original_args[@]}"; do_uninstall ;;

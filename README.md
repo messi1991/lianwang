@@ -61,6 +61,18 @@ sb user qr alice    # 显示 alice 的 sing-box 导入二维码
 sb user del alice   # 删除 alice，他的链接立即失效
 ```
 
+## WARP 出口（纯 IPv6 服务器用）
+
+服务器没有 IPv4 出口时，IPv4 网站打不开。开启 WARP 后，IPv4 网站走 Cloudflare WARP，IPv6 网站仍直连：
+
+```bash
+sb warp on      # 开启
+sb warp off     # 关闭
+sb warp status  # 查看状态
+```
+
+也可以安装时直接加 `--warp`。
+
 ## 客户端导入
 
 - **sing-box 客户端**：在服务器上运行 `sb qr`，用客户端扫描终端里的黑白块二维码（需已启用 Tunnel 备用节点）。
