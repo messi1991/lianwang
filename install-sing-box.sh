@@ -1574,7 +1574,7 @@ backup_existing() {
   if [[ -f "${KEY_FILE}" ]]; then cp -a "${KEY_FILE}" "${BACKUP_DIR}/key-${stamp}.pem"; fi
   chmod 600 "${BACKUP_DIR}"/* 2>/dev/null || true
   # 只保留最近 40 个备份文件，避免含凭据的历史副本无限累积。
-  ls -t "${BACKUP_DIR}"/* 2>/dev/null | tail -n +41 | while IFS= read -r old; do
+  { ls -t "${BACKUP_DIR}"/* 2>/dev/null || true; } | tail -n +41 | while IFS= read -r old; do
     rm -f "${old}"
   done
   return 0
