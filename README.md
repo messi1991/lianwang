@@ -40,6 +40,7 @@ sudo bash install-sing-box.sh install --tunnel-host proxy.example.com
 安装完成后直接用快捷命令 `sb`（自动加 sudo）：
 
 ```bash
+sb           # 只展示信息：节点链接、端口、用户、Tunnel、WARP 状态
 sb qr        # 显示 sing-box 客户端导入二维码
 sb show      # 查看节点链接
 sb status    # 查看运行状态

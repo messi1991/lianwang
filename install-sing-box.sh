@@ -99,7 +99,8 @@ usage() {
   sudo bash ${SCRIPT_NAME} [命令] [选项]
 
 命令:
-  install    安装/更新并配置 sing-box（默认命令，重复运行保留原凭据）
+  (无命令)   只展示当前信息：节点链接、端口、用户、Tunnel、WARP 状态
+  install    安装/更新并配置 sing-box（重复运行保留原凭据）
   show       显示节点链接和客户端文件位置
   qr [用户]  显示 sing-box 客户端导入二维码（终端黑白块，需启用 Tunnel）
   warp       WARP 出口（IPv4 网站走 WARP）: warp on / warp off / warp status
@@ -147,7 +148,7 @@ install / rotate 选项:
   sudo bash ${SCRIPT_NAME} qr
   sudo bash ${SCRIPT_NAME} rotate --yes
 
-安装完成后可直接用快捷命令：sb qr / sb show / sb status / sb rotate / sb user add alice
+安装完成后：sb 只看信息；sb qr / sb warp on / sb user add alice 等带命令才是操作
 
 注意:
   - 云服务器安全组/防火墙仍需放行脚本输出的 TCP 与 UDP 端口。
@@ -1550,14 +1551,21 @@ print_summary() {
   fi
   if [[ -n "$(state_get tunnel_host)" ]]; then
     echo
-    echo "Tunnel 备用节点：$(state_get tunnel_host)（直连 IP 被封时手动切换）"
+    echo "Tunnel 备用节点：$(state_get tunnel_host)（cloudflared: $(systemctl is-active "${TUNNEL_SERVICE_NAME}" 2>/dev/null || echo unknown)）"
+  fi
+  echo
+  echo "服务状态：sing-box $(systemctl is-active "${SERVICE_NAME}" 2>/dev/null || echo unknown)"
+  echo "用户：$(run_python user-list "${STATE_FILE}" | paste -sd ', ' -)"
+  if [[ "$(state_get warp_enabled)" == "1" ]]; then
+    echo "WARP 出口：已启用（IPv4 网站走 WARP，IPv6 直连）"
+  else
+    echo "WARP 出口：未启用（开启: sb warp on）"
   fi
   echo
   echo "客户端文件目录：${CLIENT_DIR}（含凭据，权限已收紧）"
   echo "  links.txt / subscription-base64.txt / clash-verge.yaml / sing-box-client.json"
   echo
-  echo "sing-box 导入二维码：sb qr"
-  echo "轮换凭据：sb rotate"
+  echo "常用操作：sb qr（导入二维码）/ sb warp on|off / sb user add <名称> / sb rotate（轮换凭据）"
 }
 
 # 软件包自带的空配置（无入站）可以直接覆盖，不必打扰用户确认。
@@ -1949,6 +1957,17 @@ do_show() {
   print_summary
 }
 
+# 无命令时只展示信息，不做任何操作。
+do_info() {
+  if [[ ! -f "${STATE_FILE}" ]]; then
+    echo "尚未安装。安装命令:"
+    echo "  sudo bash ${SCRIPT_NAME} install"
+    echo "查看全部命令: sb help"
+    return 0
+  fi
+  print_summary
+}
+
 do_qr() {
   require_installed
   command -v qrencode >/dev/null 2>&1 || die "缺少 qrencode，请重新运行 install 或 apt install qrencode。"
@@ -2154,8 +2173,10 @@ do_uninstall() {
 # ---------------------------------------------------------------------------
 main() {
   local -a original_args=("$@")
-  local command="install"
-  if [[ $# -gt 0 && "$1" != -* ]]; then
+  local command="info"
+  if [[ $# -gt 0 && "$1" == -* ]]; then
+    command="install"
+  elif [[ $# -gt 0 ]]; then
     command="$1"
     shift
   fi
@@ -2193,6 +2214,7 @@ main() {
 
   case "${command}" in
     help) usage ;;
+    info) require_root "${original_args[@]}"; do_info ;;
     install) require_root "${original_args[@]}"; do_install ;;
     rotate) ROTATE=1; require_root "${original_args[@]}"; do_install ;;
     show) require_root "${original_args[@]}"; do_show ;;
