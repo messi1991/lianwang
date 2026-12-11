@@ -369,9 +369,8 @@ def build_links(s):
         quote(name + "-Reality", safe=""))
     hy2_params = {
         "sni": s["sni"],
-        # insecure=1 在这里只表示不走公共 CA 信任链；
-        # 真正的身份校验由 pinSHA256 证书指纹锁定完成。
-        "insecure": "1",
+        # 不带 insecure=1：身份校验由 pinSHA256 证书指纹锁定完成，
+        # 带 insecure 会让 v2rayN 等客户端报 AllowInsecure 不安全配置警告。
         "pinSHA256": s["cert_sha256"],
         "obfs": "salamander",
         "obfs-password": s["hy2_obfs_password"],
