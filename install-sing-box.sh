@@ -1121,6 +1121,7 @@ write_cloudflared_service() {
 Description=Cloudflare Tunnel for sing-box backup node
 After=network-online.target ${SERVICE_NAME}.service
 Wants=network-online.target
+StartLimitIntervalSec=0
 
 [Service]
 Type=simple
@@ -1260,6 +1261,7 @@ PYEOF
 [Unit]
 Description=sing-box profile gateway for Cloudflare Tunnel
 After=network.target ${SERVICE_NAME}.service
+StartLimitIntervalSec=0
 
 [Service]
 Type=simple
