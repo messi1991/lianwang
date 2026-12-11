@@ -427,20 +427,23 @@ def server_config(s, cert_path, key_path):
         hy2["ignore_client_bandwidth"] = True
 
     rules = [{"ip_is_private": True, "action": "reject"}]
-    # 服务器没有对应地址族出口时快速拒绝，让客户端立即回退另一地址族，
-    # 而不是等连接超时（手机 DNS 拿到 AAAA 后直连 IPv6 目标是常见情况）。
-    if s.get("dns_strategy") == "ipv4_only":
-        rules.append({"ip_cidr": ["::/0"], "action": "reject"})
-    elif s.get("dns_strategy") == "ipv6_only":
-        rules.append({"ip_cidr": ["0.0.0.0/0"], "action": "reject"})
     if not s.get("allow_smtp"):
         rules.append({"port": [25, 465, 587], "action": "reject"})
     if s.get("warp_enabled"):
-        # 先把域名解析成 IP，ip_version 规则才能判断目标是 IPv4 还是 IPv6；
-        # 只让 IPv4 目标走 WARP，IPv6 目标保持服务器原生直连。
+        # 先把域名解析成 IP 才能按地址族分流；原生缺失的地址族走 WARP，
+        # 另一族保持原生直连。双栈原生时按旧行为让 IPv4 走 WARP。
         rules.append({"action": "resolve"})
-        rules.append({"ip_cidr": ["0.0.0.0/0"], "action": "route",
-                      "outbound": "warp-out"})
+        if s.get("dns_strategy") == "ipv4_only":
+            rules.append({"ip_cidr": ["::/0"], "action": "route",
+                          "outbound": "warp-out"})
+        else:
+            rules.append({"ip_cidr": ["0.0.0.0/0"], "action": "route",
+                          "outbound": "warp-out"})
+    elif s.get("dns_strategy") == "ipv4_only":
+        # 无对应地址族出口且无 WARP 时快速拒绝，让客户端回退另一族。
+        rules.append({"ip_cidr": ["::/0"], "action": "reject"})
+    elif s.get("dns_strategy") == "ipv6_only":
+        rules.append({"ip_cidr": ["0.0.0.0/0"], "action": "reject"})
 
     inbounds = [
             {
@@ -571,6 +574,12 @@ def client_outbounds(s, cert_pem):
         }
     return vless, hy2, tunnel
 
+def effective_dns_strategy(s):
+    # WARP 能补齐原生缺失的地址族，客户端无需单栈限制。
+    if s.get("warp_enabled"):
+        return ""
+    return s.get("dns_strategy") or ""
+
 def singbox_client_config(s, cert_pem):
     vless, hy2, tunnel = client_outbounds(s, cert_pem)
     selector = ["auto", "vless-reality", "hysteria2"]
@@ -589,14 +598,15 @@ def singbox_client_config(s, cert_pem):
                 ],
                 "final": "remote",
             },
-            **({"strategy": s["dns_strategy"]} if s.get("dns_strategy") else {}),
+            **({"strategy": effective_dns_strategy(s)}
+               if effective_dns_strategy(s) else {}),
         ),
         "inbounds": [{
             "type": "tun",
             "tag": "tun-in",
             # 服务器无 IPv6 出口时 TUN 不分配 IPv6 地址，迫使应用走 IPv4；
             # 否则应用拿到 AAAA 后直连 IPv6 目标，DNS 策略也拦不住。
-            "address": (["172.19.0.1/30"] if s.get("dns_strategy") == "ipv4_only"
+            "address": (["172.19.0.1/30"] if effective_dns_strategy(s) == "ipv4_only"
                         else ["172.19.0.1/30", "fdfe:dcba:9876::1/126"]),
             "auto_route": True,
             "strict_route": True,
@@ -627,7 +637,7 @@ def singbox_client_config(s, cert_pem):
                 {"protocol": "dns", "action": "hijack-dns"},
                 {"ip_is_private": True, "outbound": "direct"},
             ] + ([{"ip_cidr": ["::/0"], "action": "reject"}]
-                 if s.get("dns_strategy") == "ipv4_only" else []),
+                 if effective_dns_strategy(s) == "ipv4_only" else []),
             "final": "proxy",
             "auto_detect_interface": True,
             "default_domain_resolver": "local",
@@ -1879,11 +1889,12 @@ do_install() {
 
   # 按服务器出站能力决定客户端 DNS 策略：无 IPv6 出口时只解析 IPv4，
   # 否则手机拿到 AAAA 后会把 IPv6 目标发给服务器，服务器无路可走。
+  # dns_strategy 记录原生缺失的地址族；启用 WARP 时缺失族改走 WARP，
+  # 客户端恢复双栈（见 effective_dns_strategy）。
   local dns_strategy=""
   if ! ip -6 route get 2606:4700:4700::1111 >/dev/null 2>&1; then
     dns_strategy="ipv4_only"
-  elif ! ip -4 route get 1.1.1.1 >/dev/null 2>&1 \
-       && [[ ${OPT_WARP} -eq 0 && "$(state_get warp_enabled 2>/dev/null)" != "1" ]]; then
+  elif ! ip -4 route get 1.1.1.1 >/dev/null 2>&1; then
     dns_strategy="ipv6_only"
   fi
 
