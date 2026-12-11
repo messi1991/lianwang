@@ -599,7 +599,10 @@ def singbox_client_config(s, cert_pem):
         "dns": dict(
             {
                 "servers": [
-                    {"type": "tls", "tag": "remote", "server": "8.8.8.8"},
+                    # detour 走代理：手机本地网络直连 8.8.8.8:853 常被封，
+                    # 不写 detour 时 DNS 会绕过代理直连而失败。
+                    {"type": "tls", "tag": "remote", "server": "8.8.8.8",
+                     "detour": "proxy"},
                     {"type": "local", "tag": "local"},
                 ],
                 "final": "remote",
