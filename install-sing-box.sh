@@ -434,7 +434,8 @@ def server_config(s, cert_path, key_path):
         # 先把域名解析成 IP，ip_version 规则才能判断目标是 IPv4 还是 IPv6；
         # 只让 IPv4 目标走 WARP，IPv6 目标保持服务器原生直连。
         rules.append({"action": "resolve"})
-        rules.append({"ip_version": 4, "action": "route", "outbound": "warp-out"})
+        rules.append({"ip_cidr": ["0.0.0.0/0"], "action": "route",
+                      "outbound": "warp-out"})
 
     inbounds = [
             {
