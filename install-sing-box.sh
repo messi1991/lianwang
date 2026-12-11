@@ -594,7 +594,10 @@ def singbox_client_config(s, cert_pem):
         "inbounds": [{
             "type": "tun",
             "tag": "tun-in",
-            "address": ["172.19.0.1/30", "fdfe:dcba:9876::1/126"],
+            # 服务器无 IPv6 出口时 TUN 不分配 IPv6 地址，迫使应用走 IPv4；
+            # 否则应用拿到 AAAA 后直连 IPv6 目标，DNS 策略也拦不住。
+            "address": (["172.19.0.1/30"] if s.get("dns_strategy") == "ipv4_only"
+                        else ["172.19.0.1/30", "fdfe:dcba:9876::1/126"]),
             "auto_route": True,
             "strict_route": True,
         }],
@@ -623,7 +626,8 @@ def singbox_client_config(s, cert_pem):
                 {"action": "sniff"},
                 {"protocol": "dns", "action": "hijack-dns"},
                 {"ip_is_private": True, "outbound": "direct"},
-            ],
+            ] + ([{"ip_cidr": ["::/0"], "action": "reject"}]
+                 if s.get("dns_strategy") == "ipv4_only" else []),
             "final": "proxy",
             "auto_detect_interface": True,
             "default_domain_resolver": "local",
