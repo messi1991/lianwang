@@ -427,6 +427,12 @@ def server_config(s, cert_path, key_path):
         hy2["ignore_client_bandwidth"] = True
 
     rules = [{"ip_is_private": True, "action": "reject"}]
+    # 服务器没有对应地址族出口时快速拒绝，让客户端立即回退另一地址族，
+    # 而不是等连接超时（手机 DNS 拿到 AAAA 后直连 IPv6 目标是常见情况）。
+    if s.get("dns_strategy") == "ipv4_only":
+        rules.append({"ip_cidr": ["::/0"], "action": "reject"})
+    elif s.get("dns_strategy") == "ipv6_only":
+        rules.append({"ip_cidr": ["0.0.0.0/0"], "action": "reject"})
     if not s.get("allow_smtp"):
         rules.append({"port": [25, 465, 587], "action": "reject"})
     if s.get("warp_enabled"):
@@ -575,13 +581,16 @@ def singbox_client_config(s, cert_pem):
     selector.append("direct")
     return {
         "log": {"level": "info", "timestamp": True},
-        "dns": {
-            "servers": [
-                {"type": "tls", "tag": "remote", "server": "8.8.8.8"},
-                {"type": "local", "tag": "local"},
-            ],
-            "final": "remote",
-        },
+        "dns": dict(
+            {
+                "servers": [
+                    {"type": "tls", "tag": "remote", "server": "8.8.8.8"},
+                    {"type": "local", "tag": "local"},
+                ],
+                "final": "remote",
+            },
+            **({"strategy": s["dns_strategy"]} if s.get("dns_strategy") else {}),
+        ),
         "inbounds": [{
             "type": "tun",
             "tag": "tun-in",
@@ -1864,6 +1873,16 @@ do_install() {
   local cert_sha
   cert_sha="$(cert_fingerprint "${work}/cert.pem")"
 
+  # 按服务器出站能力决定客户端 DNS 策略：无 IPv6 出口时只解析 IPv4，
+  # 否则手机拿到 AAAA 后会把 IPv6 目标发给服务器，服务器无路可走。
+  local dns_strategy=""
+  if ! ip -6 route get 2606:4700:4700::1111 >/dev/null 2>&1; then
+    dns_strategy="ipv4_only"
+  elif ! ip -4 route get 1.1.1.1 >/dev/null 2>&1 \
+       && [[ ${OPT_WARP} -eq 0 && "$(state_get warp_enabled 2>/dev/null)" != "1" ]]; then
+    dns_strategy="ipv6_only"
+  fi
+
   # 先带入旧状态（保留多用户列表），再覆盖顶层字段。
   if [[ ${have_state} -eq 1 ]]; then
     cp -a "${STATE_FILE}" "${work}/state.json"
@@ -1876,7 +1895,7 @@ do_install() {
     hy2_obfs_password "${obfs_pass}" cert_sha256 "${cert_sha}" \
     bandwidth_mbps "${bandwidth}" allow_smtp "${allow_smtp}" \
     clash_port "${clash_port}" clash_dns_port "${clash_dns_port}" \
-    profile_url "${profile_url}" \
+    profile_url "${profile_url}" dns_strategy "${dns_strategy}" \
     tunnel_host "${tunnel_host}" tunnel_port "${tunnel_port}" \
     tunnel_uuid "${tunnel_uuid}" tunnel_path "${tunnel_path}" \
     profile_secret "${profile_secret}"
