@@ -1019,8 +1019,8 @@ state_get() { run_python get "${STATE_FILE}" "$1"; }
 apt_install_prereqs() {
   export DEBIAN_FRONTEND=noninteractive
   log "更新软件包索引并安装基础依赖..."
-  apt-get update -qq
-  apt-get install -y -qq curl ca-certificates gnupg openssl qrencode python3 iproute2 >/dev/null
+  apt-get -o DPkg::Lock::Timeout=300 update -qq
+  apt-get -o DPkg::Lock::Timeout=300 install -y -qq curl ca-certificates gnupg openssl qrencode python3 iproute2 >/dev/null
 }
 
 install_singbox_package() {
@@ -1067,8 +1067,8 @@ EOF
     rm -f /etc/apt/sources.list.d/sagernet.list
   fi
   log "安装/更新 sing-box（官方稳定版）..."
-  apt-get update -qq
-  apt-get install -y -qq sing-box >/dev/null
+  apt-get -o DPkg::Lock::Timeout=300 update -qq
+  apt-get -o DPkg::Lock::Timeout=300 install -y -qq sing-box >/dev/null
   command -v sing-box >/dev/null 2>&1 || die "sing-box 安装后仍未找到可执行文件。"
   log "sing-box 版本：$(sing-box version | head -n 1)"
 }
@@ -1097,8 +1097,8 @@ install_cloudflared_package() {
   printf 'deb [signed-by=%s] https://pkg.cloudflare.com/cloudflared any main\n' \
     "${CF_APT_KEY_FILE}" >"${CF_APT_SOURCE_FILE}"
   log "安装/更新 cloudflared（Cloudflare 官方仓库）..."
-  apt-get update -qq
-  apt-get install -y -qq cloudflared >/dev/null
+  apt-get -o DPkg::Lock::Timeout=300 update -qq
+  apt-get -o DPkg::Lock::Timeout=300 install -y -qq cloudflared >/dev/null
   command -v cloudflared >/dev/null 2>&1 || die "cloudflared 安装后仍未找到可执行文件。"
   log "cloudflared 版本：$(cloudflared --version 2>/dev/null | head -n 1)"
 }
@@ -2227,7 +2227,7 @@ do_uninstall() {
   systemctl daemon-reload || true
   if [[ ${OPT_PURGE_PACKAGE} -eq 1 ]]; then
     export DEBIAN_FRONTEND=noninteractive
-    apt-get purge -y -qq sing-box cloudflared >/dev/null || true
+    apt-get -o DPkg::Lock::Timeout=300 purge -y -qq sing-box cloudflared >/dev/null || true
     rm -f "${APT_SOURCE_FILE}" "${APT_KEY_FILE}" "${CF_APT_SOURCE_FILE}" "${CF_APT_KEY_FILE}"
     log "已卸载 sing-box、cloudflared 程序包及官方仓库配置。"
   fi
