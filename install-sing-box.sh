@@ -64,6 +64,7 @@ readonly SB_COMMAND="/usr/local/bin/sb"
 readonly TUNNEL_DEFAULT_PORT=28080
 readonly PORT_MIN=20000
 readonly PORT_MAX=29999
+readonly SCRIPT_VERSION="2026.12.11"
 
 # 可由命令行覆盖的选项
 OPT_HOST=""
@@ -233,7 +234,10 @@ import socket, sys
 port = int(sys.argv[1])
 for family, addr in ((socket.AF_INET, "0.0.0.0"), (socket.AF_INET6, "::")):
     for sock_type in (socket.SOCK_STREAM, socket.SOCK_DGRAM):
-        s = socket.socket(family, sock_type)
+        try:
+            s = socket.socket(family, sock_type)
+        except OSError:
+            continue
         try:
             if family == socket.AF_INET6:
                 s.setsockopt(socket.IPPROTO_IPV6, socket.IPV6_V6ONLY, 1)
@@ -296,7 +300,24 @@ def atomic_write(path, content, mode=0o600):
     os.chmod(tmp, mode)
     os.replace(tmp, path)
 
+def migrate_state(s):
+    # 旧版本 state 缺字段时补全，避免空凭据或格式化崩溃。
+    for user in s.get("users") or []:
+        if not user.get("tunnel_uuid"):
+            user["tunnel_uuid"] = str(uuid_module.uuid4())
+        if not user.get("profile_secret"):
+            user["profile_secret"] = secrets.token_hex(16)
+    if not s.get("tunnel_uuid"):
+        s["tunnel_uuid"] = str(uuid_module.uuid4())
+    if not s.get("profile_secret"):
+        s["profile_secret"] = secrets.token_hex(16)
+    for key in ("clash_port", "clash_dns_port"):
+        if not isinstance(s.get(key), int) or not s[key]:
+            s[key] = 20000 + secrets.randbelow(10000)
+    return s
+
 def all_users(s):
+    migrate_state(s)
     # 第一个是默认用户（顶层凭据，兼容旧版本）；其余在 s["users"]。
     users = [{
         "username": "default",
@@ -899,14 +920,18 @@ def cmd_warp_register(args):
         method="POST")
     with urllib.request.urlopen(req, timeout=30) as resp:
         data = json.load(resp)
-    cfg = data["config"]
-    addresses = cfg["interface"]["addresses"]
-    peer = cfg["peers"][0]
-    endpoint_v6 = peer["endpoint"].get("v6", "")
-    # 纯 IPv6 服务器要用 IPv6 端点；去掉 [地址]:端口 形式里的括号和端口。
-    endpoint = endpoint_v6.rsplit("]:", 1)[0].lstrip("[") if endpoint_v6 else \
-        peer["endpoint"]["host"].rsplit(":", 1)[0]
-    reserved = list(base64.b64decode(cfg["client_id"]))
+    cfg = data.get("config") or {}
+    addresses = (cfg.get("interface") or {}).get("addresses") or {}
+    peers = cfg.get("peers") or []
+    if not addresses.get("v4") or not addresses.get("v6") or not peers:
+        sys.exit("WARP 注册响应不完整，请稍后重试")
+    peer = peers[0]
+    # 用域名端点，让 sing-box 按服务器实际网络解析 IPv4/IPv6。
+    endpoint = (peer.get("endpoint") or {}).get("host", "engage.cloudflareclient.com:2408")
+    endpoint = endpoint.rsplit(":", 1)[0]
+    reserved = list(base64.b64decode(cfg.get("client_id", "")))
+    if len(reserved) != 3:
+        sys.exit("WARP 注册响应 client_id 异常，请稍后重试")
     s.update({
         "warp_enabled": True,
         "warp_private_key": private_key,
@@ -948,9 +973,10 @@ def cmd_set(args):
     it = iter(args[1:])
     for key in it:
         raw = next(it)
-        if raw in ("true", "false"):
+        if key in ("allow_smtp",):
             s[key] = (raw == "true")
-        elif raw.isdigit():
+        elif key in ("reality_port", "hy2_port", "bandwidth_mbps",
+                     "clash_port", "clash_dns_port", "tunnel_port") and raw.isdigit():
             s[key] = int(raw)
         else:
             s[key] = raw
@@ -1003,7 +1029,7 @@ install_singbox_package() {
   local tmp_key
   tmp_key="$(mktemp)"
   log "下载并校验 SagerNet 官方仓库签名公钥..."
-  curl -fsSL --retry 3 --connect-timeout 10 https://sing-box.app/gpg.key -o "${tmp_key}"
+  curl -fsSL --proto '=https' --tlsv1.2 --retry 3 --connect-timeout 10 https://sing-box.app/gpg.key -o "${tmp_key}"
   local fingerprint
   fingerprint="$(gpg --batch --show-keys --with-colons "${tmp_key}" 2>/dev/null \
     | awk -F: '$1 == "fpr" { print $10; exit }')"
@@ -1014,8 +1040,19 @@ install_singbox_package() {
       die "仓库公钥指纹不匹配（得到 ${fingerprint:-未知}）。这可能是官方轮换了密钥，也可能是中间人攻击；请先通过官方渠道核实，再加 --allow-new-apt-key 重试。"
     fi
   fi
-  install -m 0644 "${tmp_key}" "${APT_KEY_FILE}"
-  rm -f "${tmp_key}"
+  # 只导出已验证指纹的那把钥匙，避免文件里混入其他钥匙被 apt 信任。
+  local gpg_home
+  gpg_home="$(mktemp -d)"
+  chmod 700 "${gpg_home}"
+  gpg --batch --homedir "${gpg_home}" --import "${tmp_key}" >/dev/null 2>&1 || true
+  gpg --batch --homedir "${gpg_home}" --export "${fingerprint}" >"${tmp_key}.bin" 2>/dev/null || true
+  rm -rf "${gpg_home}"
+  if [[ -s "${tmp_key}.bin" ]]; then
+    install -m 0644 "${tmp_key}.bin" "${APT_KEY_FILE}"
+  else
+    install -m 0644 "${tmp_key}" "${APT_KEY_FILE}"
+  fi
+  rm -f "${tmp_key}" "${tmp_key}.bin"
   cat >"${APT_SOURCE_FILE}" <<EOF
 Types: deb
 URIs: https://deb.sagernet.org/
@@ -1042,7 +1079,7 @@ install_cloudflared_package() {
   local tmp_key
   tmp_key="$(mktemp)"
   log "下载并校验 Cloudflare 官方仓库签名公钥..."
-  curl -fsSL --retry 3 --connect-timeout 10 \
+  curl -fsSL --proto '=https' --tlsv1.2 --retry 3 --connect-timeout 10 \
     https://pkg.cloudflare.com/cloudflare-main.gpg -o "${tmp_key}"
   local fingerprint
   fingerprint="$(gpg --batch --show-keys --with-colons "${tmp_key}" 2>/dev/null \
@@ -1184,6 +1221,8 @@ class Handler(socketserver.BaseRequestHandler):
                 self.request.sendall(b"HTTP/1.1 502 Bad Gateway\r\nContent-Length: 0\r\n\r\n")
                 return
             backend.sendall(head + b"\r\n\r\n" + rest)
+            self.request.settimeout(None)
+            backend.settimeout(None)
             t = threading.Thread(target=relay, args=(self.request, backend), daemon=True)
             t.start()
             relay(backend, self.request)
@@ -1261,6 +1300,7 @@ remove_profile_gateway() {
 # 把每个用户的客户端配置同步到网关可读目录，并生成密钥路径映射。
 sync_profiles() {
   install -d -o root -g "${SERVICE_USER}" -m 0750 "${STATE_DIR}" "${PROFILES_DIR}"
+  find "${PROFILES_DIR}" -mindepth 1 -delete 2>/dev/null || true
   chown root:"${SERVICE_USER}" "${STATE_DIR}" "${PROFILES_DIR}"
   chmod 750 "${STATE_DIR}" "${PROFILES_DIR}"
   local username src
@@ -1433,13 +1473,13 @@ firewall_allow() {
 
 firewall_remove() {
   local reality_port="$1" hy2_port="$2"
-  [[ -n "${reality_port}" && -n "${hy2_port}" ]] || return 0
+  [[ -n "${reality_port}" || -n "${hy2_port}" ]] || return 0
   if command -v ufw >/dev/null 2>&1 && ufw status 2>/dev/null | grep -qi '^Status: active'; then
-    ufw delete allow "${reality_port}/tcp" >/dev/null 2>&1 || true
-    ufw delete allow "${hy2_port}/udp" >/dev/null 2>&1 || true
+    [[ -n "${reality_port}" ]] && ufw delete allow "${reality_port}/tcp" >/dev/null 2>&1 || true
+    [[ -n "${hy2_port}" ]] && ufw delete allow "${hy2_port}/udp" >/dev/null 2>&1 || true
   elif command -v firewall-cmd >/dev/null 2>&1 && firewall-cmd --state >/dev/null 2>&1; then
-    firewall-cmd --permanent --remove-port="${reality_port}/tcp" >/dev/null 2>&1 || true
-    firewall-cmd --permanent --remove-port="${hy2_port}/udp" >/dev/null 2>&1 || true
+    [[ -n "${reality_port}" ]] && firewall-cmd --permanent --remove-port="${reality_port}/tcp" >/dev/null 2>&1 || true
+    [[ -n "${hy2_port}" ]] && firewall-cmd --permanent --remove-port="${hy2_port}/udp" >/dev/null 2>&1 || true
     firewall-cmd --reload >/dev/null 2>&1 || true
   fi
 }
@@ -1531,6 +1571,10 @@ backup_existing() {
   [[ -f "${CERT_FILE}" ]] && cp -a "${CERT_FILE}" "${BACKUP_DIR}/cert-${stamp}.pem"
   [[ -f "${KEY_FILE}" ]] && cp -a "${KEY_FILE}" "${BACKUP_DIR}/key-${stamp}.pem"
   chmod 600 "${BACKUP_DIR}"/* 2>/dev/null || true
+  # 只保留最近 40 个备份文件，避免含凭据的历史副本无限累积。
+  ls -t "${BACKUP_DIR}"/* 2>/dev/null | tail -n +41 | while IFS= read -r old; do
+    rm -f "${old}"
+  done
 }
 
 print_summary() {
@@ -1538,7 +1582,7 @@ print_summary() {
   links="$(run_python links "${STATE_FILE}")"
   echo
   echo "=================================================================="
-  echo " sing-box 已启动：VLESS REALITY $(state_get reality_port)/TCP + Hysteria2 $(state_get hy2_port)/UDP"
+  echo " sing-box（$(systemctl is-active "${SERVICE_NAME}" 2>/dev/null || echo unknown)）：VLESS REALITY $(state_get reality_port)/TCP + Hysteria2 $(state_get hy2_port)/UDP"
   echo " 请确认云安全组/本机防火墙已放行以上两个端口。"
   echo "=================================================================="
   echo
@@ -1566,6 +1610,7 @@ print_summary() {
   echo "  links.txt / subscription-base64.txt / clash-verge.yaml / sing-box-client.json"
   echo
   echo "常用操作：sb qr（导入二维码）/ sb warp on|off / sb user add <名称> / sb rotate（轮换凭据）"
+  echo "脚本版本：${SCRIPT_VERSION}（链接含凭据，不要截图分享）"
 }
 
 # 软件包自带的空配置（无入站）可以直接覆盖，不必打扰用户确认。
@@ -1587,16 +1632,8 @@ PY
 do_install() {
   check_os
   acquire_lock
-  apt_install_prereqs
-  install_singbox_package
-  ensure_service_user
-  install -d -o root -g "${SERVICE_USER}" -m 0750 "${STATE_DIR}"
-  chown root:"${SERVICE_USER}" "${STATE_DIR}"
-  chmod 750 "${STATE_DIR}" "${BACKUP_DIR}"
-
   local have_state=0
   [[ -f "${STATE_FILE}" ]] && have_state=1
-
   if [[ ${have_state} -eq 0 && -f "${CONFIG_FILE}" && -s "${CONFIG_FILE}" ]] \
      && ! config_is_trivial; then
     warn "检测到已有的 ${CONFIG_FILE}，且不是本脚本生成的配置。"
@@ -1607,6 +1644,13 @@ do_install() {
     confirm "轮换将更换全部端口与凭据，旧链接/二维码立即失效，是否继续？" \
       || die "已取消轮换。"
   fi
+  apt_install_prereqs
+  install_singbox_package
+  ensure_service_user
+  install -d -o root -g "${SERVICE_USER}" -m 0750 "${STATE_DIR}"
+  chown root:"${SERVICE_USER}" "${STATE_DIR}"
+  chmod 750 "${STATE_DIR}"
+  install -d -o root -g root -m 0700 "${BACKUP_DIR}"
 
   # ---- 确定 host / name / sni ----
   local host="${OPT_HOST}" name="${OPT_NAME}" sni="${OPT_SNI}"
@@ -1632,6 +1676,8 @@ do_install() {
     name="$(hostname -s 2>/dev/null | tr -cd 'A-Za-z0-9._-' || true)"
     [[ -n "${name}" ]] || name="sing-box"
   fi
+  [[ "${name}" =~ ^[A-Za-z0-9._-]{1,32}$ ]] \
+    || die "节点名只能用字母、数字、点、下划线和连字符（1-32 位）：${name}"
 
   local old_sni=""
   [[ ${have_state} -eq 1 ]] && old_sni="$(state_get sni)"
@@ -1715,7 +1761,7 @@ do_install() {
   fi
 
   local bandwidth="${OPT_BANDWIDTH}"
-  if [[ ${have_state} -eq 1 && ${ROTATE} -eq 0 && ${OPT_BANDWIDTH_SET} -eq 0 ]]; then
+  if [[ ${have_state} -eq 1 && ${OPT_BANDWIDTH_SET} -eq 0 ]]; then
     bandwidth="$(state_get bandwidth_mbps)"
     [[ -n "${bandwidth}" ]] || bandwidth=0
   fi
@@ -1724,7 +1770,7 @@ do_install() {
   local allow_smtp="false"
   if [[ ${OPT_ALLOW_SMTP} -eq 1 ]]; then
     allow_smtp="true"
-  elif [[ ${have_state} -eq 1 && ${ROTATE} -eq 0 ]]; then
+  elif [[ ${have_state} -eq 1 ]]; then
     [[ "$(state_get allow_smtp)" == "1" ]] && allow_smtp="true"
   fi
 
@@ -1773,7 +1819,13 @@ do_install() {
         || die "无法读取 --tunnel-token-file 指定的文件：${OPT_TUNNEL_TOKEN_FILE}"
       tunnel_token="$(tr -d '[:space:]' <"${OPT_TUNNEL_TOKEN_FILE}")"
     elif [[ -n "${CF_TUNNEL_TOKEN:-}" ]]; then
-      tunnel_token="${CF_TUNNEL_TOKEN}"
+      tunnel_token="$(printf '%s' "${CF_TUNNEL_TOKEN}" | tr -d '[:space:]')"
+    elif [[ ${have_state} -eq 1 && -n "$(state_get tunnel_host)" \
+         && "$(state_get tunnel_host)" != "${tunnel_host}" && -t 0 ]]; then
+      printf 'Tunnel 域名已变更，请输入新隧道的 token（输入不回显）: ' >&2
+      read -r -s tunnel_token
+      printf '\n' >&2
+      tunnel_token="$(printf '%s' "${tunnel_token}" | tr -d '[:space:]')"
     elif [[ -r "${TUNNEL_TOKEN_FILE}" ]]; then
       tunnel_token="$(tr -d '[:space:]' <"${TUNNEL_TOKEN_FILE}")"
     elif [[ -t 0 ]]; then
@@ -1781,7 +1833,7 @@ do_install() {
       read -r -s tunnel_token
       printf '\n' >&2
     fi
-    [[ ${#tunnel_token} -ge 20 && "${tunnel_token}" != *" "* ]] \
+    [[ ${#tunnel_token} -ge 20 && "${tunnel_token}" =~ ^[A-Za-z0-9._=-]+$ ]] \
       || die "未取得有效的 Cloudflare Tunnel token。请在 Cloudflare 后台 Zero Trust → Networks → Tunnels 创建隧道后，用 --tunnel-token-file、环境变量 CF_TUNNEL_TOKEN 或交互输入提供 token。"
     install_cloudflared_package
   else
@@ -1825,6 +1877,11 @@ do_install() {
     profile_secret "${profile_secret}"
   if [[ ${ROTATE} -eq 1 ]]; then
     run_python users-rotate "${work}/state.json"
+    # rotate 同时轮换 WARP 凭据：清掉旧私钥后重新注册。
+    if [[ "$(run_python get "${work}/state.json" warp_enabled)" == "1" || ${OPT_WARP} -eq 1 ]]; then
+      run_python set "${work}/state.json" warp_private_key ""
+      OPT_WARP=1
+    fi
   fi
   if [[ ${OPT_WARP} -eq 1 ]]; then
     log "注册/启用 WARP 出口（IPv4 网站走 WARP）..."
@@ -1858,12 +1915,6 @@ do_install() {
   fi
   install -o root -g root -m 0600 "${work}/state.json" "${STATE_FILE}"
 
-  install -d -m 0700 "${CLIENT_DIR}"
-  cp -a "${work}/clients/." "${CLIENT_DIR}/"
-  chmod 700 "${CLIENT_DIR}"
-  chmod 600 "${CLIENT_DIR}"/* 2>/dev/null || true
-  # 二维码只在终端以黑白块显示，不生成图片；清掉旧版本留下的 qr 图片目录。
-  rm -rf "${CLIENT_DIR}/qr"
 
   # 时间同步对 REALITY/TLS 校验很重要。
   if command -v timedatectl >/dev/null 2>&1; then
@@ -1896,13 +1947,19 @@ do_install() {
     die "服务启动失败且无可回滚的旧配置。查看日志：journalctl -u ${SERVICE_NAME} -n 100 --no-pager"
   fi
 
+  # 服务验证成功后才同步客户端文件，并清掉已不存在用户/旧链接的残留。
+  install -d -m 0700 "${CLIENT_DIR}"
+  find "${CLIENT_DIR}" -mindepth 1 -delete 2>/dev/null || true
+  cp -a "${work}/clients/." "${CLIENT_DIR}/"
+  chmod 700 "${CLIENT_DIR}"
+  chmod 600 "${CLIENT_DIR}"/* 2>/dev/null || true
+
   firewall_allow "${reality_port}" "${hy2_port}"
-  if [[ -n "${old_reality_port}" \
-     && "${old_reality_port}" != "${reality_port}" \
-     && "${old_reality_port}" != "${hy2_port}" \
-     && "${old_hy2_port}" != "${reality_port}" \
-     && "${old_hy2_port}" != "${hy2_port}" ]]; then
-    firewall_remove "${old_reality_port}" "${old_hy2_port}"
+  if [[ -n "${old_reality_port}" && "${old_reality_port}" != "${reality_port}" ]]; then
+    firewall_remove "${old_reality_port}" ""
+  fi
+  if [[ -n "${old_hy2_port}" && "${old_hy2_port}" != "${hy2_port}" ]]; then
+    firewall_remove "" "${old_hy2_port}"
   fi
 
   if [[ -n "${tunnel_host}" ]]; then
@@ -1985,13 +2042,21 @@ do_qr() {
 apply_user_change() {
   local work
   work="$(mktemp -d)"
-  run_python render "${STATE_FILE}" "${work}/config.json" "${CLIENT_DIR}" \
+  mkdir -p "${work}/clients"
+  run_python render "${STATE_FILE}" "${work}/config.json" "${work}/clients" \
     "${CERT_FILE}" "${KEY_FILE}" "${CERT_FILE}" \
     && sing-box check -c "${work}/config.json" \
     && install -o root -g "${SERVICE_USER}" -m 0640 "${work}/config.json" "${CONFIG_FILE}" \
     && systemctl restart "${SERVICE_NAME}" \
     && verify_listening "$(state_get reality_port)" "$(state_get hy2_port)"
   local rc=$?
+  if [[ ${rc} -eq 0 ]]; then
+    install -d -m 0700 "${CLIENT_DIR}"
+    find "${CLIENT_DIR}" -mindepth 1 -delete 2>/dev/null || true
+    cp -a "${work}/clients/." "${CLIENT_DIR}/"
+    chmod 700 "${CLIENT_DIR}"
+    chmod 600 "${CLIENT_DIR}"/* 2>/dev/null || true
+  fi
   rm -rf "${work}"
   if [[ ${rc} -eq 0 && -n "$(state_get tunnel_host)" ]]; then
     sync_profiles
@@ -2020,15 +2085,14 @@ do_user() {
         rm -f "${backup_state}" "${backup_config}"
         exit 1
       fi
-      if [[ "${action}" == "del" ]]; then
-        rm -rf "${CLIENT_DIR}/users/${username}" "${PROFILES_DIR}/${username}.json"
-      fi
       if apply_user_change; then
         rm -f "${backup_state}" "${backup_config}"
         if [[ "${action}" == "add" ]]; then
           log "用户 ${username} 已添加。他的节点链接:"
           run_python links "${STATE_FILE}" "${username}" | grep -v '^sing-box://' || true
+          if [[ -n "$(state_get tunnel_host)" ]]; then
           echo "他的 sing-box 导入二维码: sb user qr ${username}"
+        fi
         else
           log "用户 ${username} 已删除，他的链接和二维码立即失效。"
         fi
@@ -2125,6 +2189,7 @@ do_status() {
 do_update() {
   check_os
   acquire_lock
+  install_sb_command || warn "快捷命令 sb 同步失败。"
   apt_install_prereqs
   install_singbox_package
   if [[ -f "${STATE_FILE}" && -n "$(state_get tunnel_host)" ]]; then
@@ -2156,7 +2221,8 @@ do_uninstall() {
   remove_profile_gateway
   firewall_remove "${reality_port}" "${hy2_port}"
   rm -f "${CONFIG_FILE}" "${CERT_FILE}" "${KEY_FILE}" "${OVERRIDE_FILE}" "${SYSCTL_FILE}"
-  rm -rf "${STATE_DIR}" "${CLIENT_DIR}"
+  rm -rf "${STATE_DIR}" "${CLIENT_DIR}" "${SB_LIB_DIR}"
+  rm -f "${SB_COMMAND}"
   rmdir "${OVERRIDE_DIR}" 2>/dev/null || true
   systemctl daemon-reload || true
   if [[ ${OPT_PURGE_PACKAGE} -eq 1 ]]; then
@@ -2212,6 +2278,12 @@ main() {
     esac
   done
 
+  if [[ ${OPT_WARP} -eq 1 && ${OPT_NO_WARP} -eq 1 ]]; then
+    die "--warp 与 --no-warp 不能同时使用。"
+  fi
+  if [[ -n "${OPT_TUNNEL_HOST}" && ${OPT_NO_TUNNEL} -eq 1 ]]; then
+    die "--tunnel-host 与 --no-tunnel 不能同时使用。"
+  fi
   case "${command}" in
     help) usage ;;
     info) require_root "${original_args[@]}"; do_info ;;

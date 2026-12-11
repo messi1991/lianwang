@@ -81,3 +81,10 @@ sb warp status  # 查看状态
 - **Clash Verge**：把服务器上 `/root/sing-box-clients/clash-verge.yaml` 导入为本地配置。
 
 节点链接和二维码含凭据，不要分享给别人。
+
+## 注意
+
+- `sb rotate` 后端口会变，记得在云安全组放行新端口、删除旧端口。
+- 纯 IPv6 服务器需要客户端网络支持 IPv6；v2rayN 对 IPv6 字面量链接导入有问题，建议用域名做 `--host`。
+- WARP 是共享出口 IP，个别网站可能弹验证码；注册方式为非官方的 wgcf 方式，凭据只存服务器本地。
+- 默认用户不能删除；删用户后共享的混淆密码等不轮换，如需彻底失效请 `sb rotate`。
