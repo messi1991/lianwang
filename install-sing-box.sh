@@ -1568,15 +1568,16 @@ backup_existing() {
   install -d -m 0700 "${BACKUP_DIR}"
   local stamp
   stamp="$(date +%Y%m%d-%H%M%S)"
-  [[ -f "${CONFIG_FILE}" ]] && cp -a "${CONFIG_FILE}" "${BACKUP_DIR}/config-${stamp}.json"
-  [[ -f "${STATE_FILE}" ]] && cp -a "${STATE_FILE}" "${BACKUP_DIR}/state-${stamp}.json"
-  [[ -f "${CERT_FILE}" ]] && cp -a "${CERT_FILE}" "${BACKUP_DIR}/cert-${stamp}.pem"
-  [[ -f "${KEY_FILE}" ]] && cp -a "${KEY_FILE}" "${BACKUP_DIR}/key-${stamp}.pem"
+  if [[ -f "${CONFIG_FILE}" ]]; then cp -a "${CONFIG_FILE}" "${BACKUP_DIR}/config-${stamp}.json"; fi
+  if [[ -f "${STATE_FILE}" ]]; then cp -a "${STATE_FILE}" "${BACKUP_DIR}/state-${stamp}.json"; fi
+  if [[ -f "${CERT_FILE}" ]]; then cp -a "${CERT_FILE}" "${BACKUP_DIR}/cert-${stamp}.pem"; fi
+  if [[ -f "${KEY_FILE}" ]]; then cp -a "${KEY_FILE}" "${BACKUP_DIR}/key-${stamp}.pem"; fi
   chmod 600 "${BACKUP_DIR}"/* 2>/dev/null || true
   # 只保留最近 40 个备份文件，避免含凭据的历史副本无限累积。
   ls -t "${BACKUP_DIR}"/* 2>/dev/null | tail -n +41 | while IFS= read -r old; do
     rm -f "${old}"
   done
+  return 0
 }
 
 print_summary() {
