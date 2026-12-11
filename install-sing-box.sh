@@ -87,6 +87,7 @@ OPT_ALLOW_SMTP=0
 OPT_ALLOW_NEW_APT_KEY=0
 OPT_PURGE_PACKAGE=0
 OPT_WARP=0
+OPT_WARP_ALL=0
 OPT_NO_WARP=0
 ROTATE=0
 
@@ -129,8 +130,10 @@ install / rotate 选项:
                               不填则依次用环境变量 CF_TUNNEL_TOKEN、已保存的
                               token，或在终端隐藏输入
   --no-tunnel                停用并移除 Tunnel 备用节点
-  --warp                     启用 WARP 出口：IPv4 目标网站走 Cloudflare WARP
-                              （纯 IPv6 服务器访问 IPv4 网站用），IPv6 仍直连
+  --warp                     启用 WARP 出口：原生缺失的地址族走 Cloudflare WARP
+                              （纯 IPv6 服务器的 IPv4、纯 IPv4 服务器的 IPv6）
+  --warp-all                 启用 WARP 出口且全部流量走 WARP
+                              （服务器原生出口被目标站封锁时用）
   --no-warp                  停用 WARP 出口
   --singbox-profile-url <URL> 你已托管的 sing-box JSON 的 HTTPS 地址，
                               脚本会额外生成 sing-box:// 远程配置导入二维码
@@ -433,7 +436,10 @@ def server_config(s, cert_path, key_path):
         # 先把域名解析成 IP 才能按地址族分流；原生缺失的地址族走 WARP，
         # 另一族保持原生直连。双栈原生时按旧行为让 IPv4 走 WARP。
         rules.append({"action": "resolve"})
-        if s.get("dns_strategy") == "ipv4_only":
+        if s.get("warp_all"):
+            rules.append({"ip_cidr": ["0.0.0.0/0", "::/0"], "action": "route",
+                          "outbound": "warp-out"})
+        elif s.get("dns_strategy") == "ipv4_only":
             rules.append({"ip_cidr": ["::/0"], "action": "route",
                           "outbound": "warp-out"})
         else:
@@ -972,6 +978,8 @@ def cmd_warp_set(args):
     path = args[0]
     s = load_state(path)
     s["warp_enabled"] = (args[1] == "on")
+    if args[1] != "on":
+        s["warp_all"] = False
     save_state(path, s)
 
 def cmd_profile_map(args):
@@ -1926,6 +1934,9 @@ do_install() {
     log "注册/启用 WARP 出口（IPv4 网站走 WARP）..."
     run_python warp-register "${work}/state.json" \
       || die "WARP 注册失败，请稍后重试；现有配置未修改。"
+    if [[ ${OPT_WARP_ALL} -eq 1 ]]; then
+      run_python set "${work}/state.json" warp_all 1
+    fi
   elif [[ ${OPT_NO_WARP} -eq 1 ]]; then
     run_python warp-set "${work}/state.json" off
   fi
@@ -2301,6 +2312,7 @@ main() {
       --tunnel-token-file) OPT_TUNNEL_TOKEN_FILE="${2:?--tunnel-token-file 需要参数}"; shift 2 ;;
       --no-tunnel) OPT_NO_TUNNEL=1; shift ;;
       --warp) OPT_WARP=1; shift ;;
+      --warp-all) OPT_WARP=1; OPT_WARP_ALL=1; shift ;;
       --no-warp) OPT_NO_WARP=1; shift ;;
       --allow-smtp) OPT_ALLOW_SMTP=1; shift ;;
       --skip-sni-check) OPT_SKIP_SNI_CHECK=1; shift ;;
