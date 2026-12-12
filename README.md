@@ -60,6 +60,7 @@ sb user list        # 查看所有用户
 sb user show alice  # 查看 alice 的链接
 sb user qr alice    # 显示 alice 的 sing-box 导入二维码
 sb user del alice   # 删除 alice，他的链接立即失效
+sb user exit alice direct  # alice 出口：direct 直连 / warp 走 WARP / auto 跟随全局
 ```
 
 ## WARP 出口（纯 IPv6 服务器用）

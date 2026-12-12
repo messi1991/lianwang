@@ -107,7 +107,8 @@ usage() {
   qr [用户]  显示 sing-box 客户端导入二维码（终端黑白块，需启用 Tunnel）
   warp       WARP 出口（IPv4 网站走 WARP）: warp on / warp off / warp status
   user       多用户管理: user add <名称> / user list / user show <名称> /
-             user qr <名称> / user del <名称>
+             user qr <名称> / user del <名称> /
+             user exit <名称> <auto|direct|warp>（按用户选出口）
   status     查看服务状态和监听端口
   update     只更新 sing-box 程序包并重启服务
   rotate     轮换全部端口、凭据和 Hysteria2 证书（旧链接立即失效）
@@ -324,6 +325,7 @@ def all_users(s):
     # 第一个是默认用户（顶层凭据，兼容旧版本）；其余在 s["users"]。
     users = [{
         "username": "default",
+        "exit": s.get("default_exit", "auto"),
         "uuid": s["uuid"],
         "hy2_password": s["hy2_password"],
         "tunnel_uuid": s.get("tunnel_uuid", ""),
@@ -436,6 +438,26 @@ def server_config(s, cert_path, key_path):
         # 先把域名解析成 IP 才能按地址族分流；原生缺失的地址族走 WARP，
         # 另一族保持原生直连。双栈原生时按旧行为让 IPv4 走 WARP。
         rules.append({"action": "resolve"})
+        # 按用户出口：warp=全部走 WARP；direct=原生直连（缺失族仍走 WARP 补齐）；
+        # auto=跟随服务器全局设置（下面的规则）。
+        warp_users = [u["username"] for u in all_users(s)
+                      if u.get("exit") == "warp"]
+        direct_users = [u["username"] for u in all_users(s)
+                        if u.get("exit") == "direct"]
+        if warp_users:
+            rules.append({"auth_user": warp_users, "action": "route",
+                          "outbound": "warp-out"})
+        if direct_users:
+            if s.get("dns_strategy") == "ipv4_only":
+                rules.append({"auth_user": direct_users,
+                              "ip_cidr": ["::/0"], "action": "route",
+                              "outbound": "warp-out"})
+            elif s.get("dns_strategy") == "ipv6_only":
+                rules.append({"auth_user": direct_users,
+                              "ip_cidr": ["0.0.0.0/0"], "action": "route",
+                              "outbound": "warp-out"})
+            rules.append({"auth_user": direct_users, "action": "route",
+                          "outbound": "direct"})
         if s.get("warp_all"):
             rules.append({"ip_cidr": ["0.0.0.0/0", "::/0"], "action": "route",
                           "outbound": "warp-out"})
@@ -880,6 +902,23 @@ def cmd_user_list(args):
     for user in all_users(s):
         print(user["username"])
 
+def cmd_user_exit(args):
+    # user-exit <state> <username> <auto|direct|warp>
+    path, username, mode = args[0], args[1], args[2]
+    if mode not in ("auto", "direct", "warp"):
+        sys.exit("出口只能是 auto / direct / warp")
+    s = load_state(path)
+    if username == "default":
+        s["default_exit"] = mode
+    else:
+        for user in s.get("users") or []:
+            if user["username"] == username:
+                user["exit"] = mode
+                break
+        else:
+            sys.exit("用户不存在: " + username)
+    save_state(path, s)
+
 def cmd_user_add(args):
     path, username = args[0], args[1]
     if not re.fullmatch(r"[A-Za-z0-9_-]{1,32}", username) or username == "default":
@@ -1034,6 +1073,8 @@ if __name__ == "__main__":
         cmd_user_add(rest)
     elif cmd == "user-del":
         cmd_user_del(rest)
+    elif cmd == "user-exit":
+        cmd_user_exit(rest)
     elif cmd == "users-rotate":
         cmd_users_rotate(rest)
     elif cmd == "profile-map":
@@ -2166,8 +2207,33 @@ do_user() {
       [[ -n "${username}" ]] || die "用法: sb user qr <名称>"
       do_qr "${username}"
       ;;
+    exit)
+      local mode="${3:-}"
+      [[ -n "${username}" && -n "${mode}" ]] \
+        || die "用法: sb user exit <名称> <auto|direct|warp>"
+      acquire_lock
+      local backup_state backup_config
+      backup_state="$(mktemp)"; backup_config="$(mktemp)"
+      cp -a "${STATE_FILE}" "${backup_state}"
+      cp -a "${CONFIG_FILE}" "${backup_config}"
+      if ! run_python user-exit "${STATE_FILE}" "${username}" "${mode}"; then
+        rm -f "${backup_state}" "${backup_config}"
+        exit 1
+      fi
+      if apply_user_change; then
+        rm -f "${backup_state}" "${backup_config}"
+        log "用户 ${username} 出口已设为 ${mode}（链接不变）。"
+      else
+        warn "应用出口变更失败，正在回滚..."
+        install -o root -g root -m 0600 "${backup_state}" "${STATE_FILE}"
+        install -o root -g "${SERVICE_USER}" -m 0640 "${backup_config}" "${CONFIG_FILE}"
+        rm -f "${backup_state}" "${backup_config}"
+        systemctl restart "${SERVICE_NAME}" >/dev/null 2>&1 || true
+        die "出口变更未生效，已回滚。"
+      fi
+      ;;
     *)
-      die "用法: sb user add|list|show|qr|del [名称]"
+      die "用法: sb user add|list|show|qr|del|exit [名称]"
       ;;
   esac
 }
