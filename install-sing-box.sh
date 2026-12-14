@@ -2115,7 +2115,13 @@ require_installed() {
 
 do_show() {
   require_installed
-  print_summary
+  # sb show <用户名> 展示该用户链接；用户名不存在直接报错，
+  # 不能静默展示 default（甲骨文实测误导过用户）。
+  if [[ -n "${1:-}" ]]; then
+    run_python links "${STATE_FILE}" "$1"
+  else
+    print_summary
+  fi
 }
 
 # 无命令时只展示信息，不做任何操作。
@@ -2419,7 +2425,7 @@ main() {
     info) require_root "${original_args[@]}"; do_info ;;
     install) require_root "${original_args[@]}"; do_install ;;
     rotate) ROTATE=1; require_root "${original_args[@]}"; do_install ;;
-    show) require_root "${original_args[@]}"; do_show ;;
+    show) require_root "${original_args[@]}"; do_show "${positionals[0]:-}" ;;
     qr) require_root "${original_args[@]}"; do_qr "${positionals[0]:-default}" ;;
     user) require_root "${original_args[@]}"; do_user "${positionals[@]}" ;;
     warp) require_root "${original_args[@]}"; do_warp "${positionals[@]}" ;;
