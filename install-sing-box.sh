@@ -42,7 +42,8 @@ readonly SERVICE_USER="sing-box"
 readonly OVERRIDE_DIR="/etc/systemd/system/sing-box.service.d"
 readonly OVERRIDE_FILE="${OVERRIDE_DIR}/10-hardening.conf"
 readonly SYSCTL_FILE="/etc/sysctl.d/99-sing-box-proxy.conf"
-readonly APT_KEY_FILE="/etc/apt/keyrings/sagernet.asc"
+# 必须是 .gpg：导出的二进制密钥环用 .asc 后缀时 Ubuntu 的 apt 会报 NO_PUBKEY。
+readonly APT_KEY_FILE="/etc/apt/keyrings/sagernet.gpg"
 readonly APT_SOURCE_FILE="/etc/apt/sources.list.d/sagernet.sources"
 readonly APT_KEY_FINGERPRINT="2C317FBD5D886B4E89BAE8DA6D9152172A2B2F0C"
 readonly CF_APT_KEY_FILE="/usr/share/keyrings/cloudflare-main.gpg"
@@ -1138,6 +1139,8 @@ Components: *
 Enabled: yes
 Signed-By: ${APT_KEY_FILE}
 EOF
+  # umask 077 会让源文件变成 600，apt 的 _apt 用户读不到会报 NO_PUBKEY。
+  chmod 0644 "${APT_SOURCE_FILE}"
   # 旧版一键命令留下的 .list 文件会与 .sources 重复，移除以免 apt 警告。
   if [[ -f /etc/apt/sources.list.d/sagernet.list ]] \
      && grep -q 'deb\.sagernet\.org' /etc/apt/sources.list.d/sagernet.list; then
@@ -1173,6 +1176,7 @@ install_cloudflared_package() {
   rm -f "${tmp_key}"
   printf 'deb [signed-by=%s] https://pkg.cloudflare.com/cloudflared any main\n' \
     "${CF_APT_KEY_FILE}" >"${CF_APT_SOURCE_FILE}"
+  chmod 0644 "${CF_APT_SOURCE_FILE}"
   log "安装/更新 cloudflared（Cloudflare 官方仓库）..."
   apt-get -o DPkg::Lock::Timeout=300 update -qq
   apt-get -o DPkg::Lock::Timeout=300 install -y -qq cloudflared >/dev/null
