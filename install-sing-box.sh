@@ -1582,7 +1582,13 @@ ensure_service_user() {
 
 write_service_override() {
   local reality_port="$1" hy2_port="$2" bin capabilities=""
-  bin="$(command -v sing-box)"
+  # 优先 apt 包的 /usr/bin/sing-box：旧手动安装的 /usr/local/bin 版本会
+  # 遮蔽新版，导致服务一直跑旧内核（甲骨文 1.14.7 遮蔽 1.14.9 实测）。
+  if [[ -x /usr/bin/sing-box ]]; then
+    bin="/usr/bin/sing-box"
+  else
+    bin="$(command -v sing-box)"
+  fi
   # 非常用高端口不需要任何特权；只有用户指定了 <1024 端口时才授予绑定能力。
   if (( reality_port < 1024 || hy2_port < 1024 )); then
     capabilities="CAP_NET_BIND_SERVICE"
